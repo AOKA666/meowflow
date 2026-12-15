@@ -1,0 +1,28 @@
+# Secrets & Local API Keys (NEVER push to GitHub!)
+.env
+.env.*
+data/settings.json
+
+# Generated projects, videos, audio, and learned styles
+data/projects/
+data/styles/
+data/ip_bible.json
+
+# Auto-generated / local audio & character portrait media
+assets/sfx/
+assets/bgm/
+assets/characters/
+assets/tts_preview.mp3
+
+# Python & IDE caches
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+.pytest_cache/
+.vscode/
+.idea/
+*.log
+.DS_Store
+Thumbs.db

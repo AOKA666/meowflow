@@ -1,0 +1,586 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>MewFlows · 短剧批量创作台</title>
+  <link rel="stylesheet" href="/static/styles.css?v=2.8" />
+</head>
+<body>
+  <!-- Slim Clean Topbar -->
+  <header class="topbar">
+    <div class="topbar-inner">
+      <div class="brand" onclick="switchTab('studio')">
+        <span class="brand-dot">🐾</span>
+        <span class="brand-name">MewFlows</span>
+      </div>
+
+      <nav class="top-nav">
+        <button class="nav-btn active" data-tab="studio">创作工坊</button>
+        <button class="nav-btn" data-tab="editor">分镜剪辑</button>
+        <button class="nav-btn" data-tab="library">角色与素材</button>
+        <button class="nav-btn" data-tab="settings">接口配置</button>
+      </nav>
+
+      <div class="top-status" id="topEngineStatus" onclick="switchTab('settings')" title="点击切换接口配置">
+        <span class="status-dot"></span>
+        <span id="engineStatusText">就绪</span>
+      </div>
+    </div>
+  </header>
+
+  <main class="container">
+    <!-- TAB 1: STUDIO (Step 1: Brainstorm Ideas -> Step 2: Confirm & Batch Generate) -->
+    <section class="tab-panel active" id="tab-studio">
+      <div class="composer-card">
+        <div class="composer-top">
+          <div class="composer-title">
+            <span class="step-badge">1</span> 先帮我想创意，确认后再批量生成
+          </div>
+          <div class="composer-controls-inline">
+            <select id="batchStyleSelect" class="select-sm" title="选择创作风格模板"></select>
+            <select id="ideaCountSelect" class="select-sm" title="一次想几条创意">
+              <option value="3">想 3 条创意</option>
+              <option value="5" selected>想 5 条创意</option>
+              <option value="8">想 8 条创意</option>
+            </select>
+            <select id="batchShotCount" class="select-sm" title="每条镜头数">
+              <option value="8">8 镜（约42s·省钱）</option>
+              <option value="10" selected>10 镜（约55s·推荐）</option>
+              <option value="12">12 镜（约65s·完整）</option>
+            </select>
+            <button type="button" class="btn btn-ghost btn-sm" id="toggleManualModeBtn">手动输入</button>
+          </div>
+        </div>
+
+        <!-- Default Mode: AI Brainstorm Bar -->
+        <div id="brainstormPanel">
+          <div class="brainstorm-bar">
+            <input
+              type="text"
+              id="topicHintInput"
+              placeholder="输入想做的方向（选填），例如：冬季硬菜、海鲜系列、农村过年大餐… 留空直接出爆款"
+            />
+            <button class="btn btn-primary" id="brainstormBtn">✨ 帮我想创意</button>
+          </div>
+
+          <!-- Step 2: Idea Confirmation Area -->
+          <div id="ideasReviewWrap" style="display:none; margin-top:18px;">
+            <div class="review-head">
+              <div class="composer-title">
+                <span class="step-badge step-badge-green">2</span> 勾选或微调创意，确认后开始生成
+              </div>
+              <div style="display:flex; gap:8px;">
+                <button type="button" class="btn btn-ghost btn-sm" id="regenIdeasBtn">🔄 换一批</button>
+                <button type="button" class="btn btn-ghost btn-sm" id="addBlankIdeaBtn">+ 手动加一条</button>
+              </div>
+            </div>
+
+            <div class="ideas-list" id="ideasList"></div>
+
+            <div class="composer-bottom" style="margin-top:14px;">
+              <div class="composer-opts">
+                <label class="check-pill">
+                  <input type="checkbox" id="chkAutoRun" checked />
+                  <span>确认后自动配音并合成成片</span>
+                </label>
+                <label class="check-pill">
+                  <input type="checkbox" id="chkCatScoop" checked />
+                  <span>植入系列彩蛋道具</span>
+                </label>
+              </div>
+              <button class="btn btn-primary" id="confirmBatchBtn">✓ 确认已选创意并批量生成</button>
+            </div>
+          </div>
+        </div>
+
+        <!-- Optional Manual Mode -->
+        <div id="manualPanel" style="display:none;">
+          <textarea
+            id="batchDishesInput"
+            class="composer-input"
+            rows="3"
+            placeholder="每行输入一道菜品或主题，例如：&#10;古法炭烤叫花鸡&#10;铁锅炖大胖头鱼"
+          ></textarea>
+          <div class="composer-chips" id="presetDishChips"></div>
+          <div class="composer-bottom">
+            <div class="composer-opts">
+              <label class="check-pill">
+                <input type="checkbox" id="chkManualAutoRun" checked />
+                <span>生成后自动配音并合成成片</span>
+              </label>
+            </div>
+            <button class="btn btn-primary" id="launchBatchBtn">直接批量生成</button>
+          </div>
+        </div>
+      </div>
+
+      <!-- Clean Queue Section -->
+      <div class="section-header">
+        <div class="section-title">
+          我的作品 <span class="count-pill" id="kpiTotal">0</span>
+        </div>
+        <button class="btn btn-ghost btn-sm" id="refreshProjectsBtn">刷新</button>
+      </div>
+
+      <div class="projects-grid" id="projectsGrid"></div>
+    </section>
+
+    <!-- TAB 2: STORYBOARD EDITOR -->
+    <section class="tab-panel" id="tab-editor">
+      <div id="sbEmptyState" class="empty-box">
+        请先在「创作工坊」选择一个作品进入分镜剪辑
+      </div>
+
+      <div id="sbWorkspace" style="display:none;">
+        <div class="editor-bar">
+          <div>
+            <h2 id="sbProjectTitle">作品名称</h2>
+            <div class="meta-sub" id="sbProjectMeta"></div>
+          </div>
+          <div class="editor-actions">
+            <button class="btn btn-ghost" id="apiGenImagesTopBtn">① 批量生首帧图（先审图）</button>
+            <button class="btn btn-primary" id="apiGenVideosTopBtn">② 确认转视频并合成</button>
+            <button class="btn btn-ghost" id="sbRecomposeBtn">仅合成成片</button>
+          </div>
+        </div>
+
+        <!-- Non-flashing Live Progress Banner -->
+        <div class="live-banner" id="editorLiveBanner" style="display:none;">
+          <div class="live-banner-top">
+            <div class="live-title">
+              <span class="live-spinner" id="liveSpinner"></span>
+              <strong id="liveStepText">处理中...</strong>
+            </div>
+            <span class="live-pct" id="livePctText">0%</span>
+          </div>
+          <div class="prog-wrap" style="height:7px;">
+            <div class="prog-bar" id="liveProgBar" style="width:0%"></div>
+          </div>
+          <div class="live-log" id="liveLogText"></div>
+        </div>
+
+        <!-- Slim Unified Utility Bar (No Duplicate Image Grid!) -->
+        <div class="editor-toolbar">
+          <div class="muted" id="gallerySummary">首帧图 0/0 · 视频 0/0（点击下方分镜图可放大，单张不满意点「重画首帧」）</div>
+          <div class="stage-btns">
+            <button class="btn btn-ghost btn-sm" id="copyImagePromptsBtn">复制生图 Prompt</button>
+            <label class="btn btn-ghost btn-sm" style="cursor:pointer;">
+              批量导入图片
+              <input type="file" id="batchUploadImagesInput" accept="image/*" multiple style="display:none;" />
+            </label>
+            <button class="btn btn-ghost btn-sm" id="copyVideoPromptsBtn">复制图生视频 Prompt</button>
+            <label class="btn btn-ghost btn-sm" style="cursor:pointer;">
+              批量导入视频
+              <input type="file" id="batchUploadVideosInput" accept="video/*" multiple style="display:none;" />
+            </label>
+          </div>
+        </div>
+
+        <div class="editor-layout">
+          <!-- Left: Shot List -->
+          <div class="shots-col" id="shotsList"></div>
+
+          <!-- Right: Sticky Video Preview -->
+          <aside class="preview-col">
+            <div class="preview-sticky">
+              <div class="phone-preview" id="sbVideoContainer">
+                <span class="muted">等待合成预览</span>
+              </div>
+              <div class="preview-btns" id="sbDownloadActions"></div>
+              <div class="caption-card">
+                <div class="caption-row"><strong>标题：</strong><span id="sbCoverTitle"></span></div>
+                <div class="caption-row"><strong>文案：</strong><span id="sbDouyinCaption"></span></div>
+              </div>
+            </div>
+          </aside>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB 3: CHARACTER LIBRARY, STYLES & AUDIO -->
+    <section class="tab-panel" id="tab-library">
+      <div class="subtabs">
+        <button class="subtab-btn active" data-subtab="characters">角色库（生图参考）</button>
+        <button class="subtab-btn" data-subtab="styles">导入视频学习风格</button>
+        <button class="subtab-btn" data-subtab="audio">配音与音效库</button>
+      </div>
+
+      <!-- Subtab 0: Character Reference Library -->
+      <div class="subtab-panel active" id="subtab-characters">
+        <div class="panel-card" style="margin-bottom:18px;">
+          <div class="card-head-row" style="margin-bottom:10px;">
+            <div>
+              <h3>角色参考图库</h3>
+              <p class="muted">为每个角色上传一张定妆参考图（或点「AI生成定妆照」），后续用中转站生图时会自动附带对应角色图，保持全片外貌一致。</p>
+            </div>
+          </div>
+          <div class="char-add-row">
+            <input type="text" id="newCharName" placeholder="新角色名（如：柯基邻居）" style="width:180px;" />
+            <input type="text" id="newCharApp" placeholder="外观特征（如：短腿胖柯基，黄白毛色，圆润大耳朵，呆萌表情）" style="flex:1;" />
+            <button class="btn btn-primary btn-sm" id="addCharBtn">+ 新增角色</button>
+          </div>
+        </div>
+
+        <div class="chars-grid" id="charsGrid"></div>
+      </div>
+
+      <!-- Subtab A: Silent Style Learner -->
+      <div class="subtab-panel" id="subtab-styles">
+        <div class="panel-card">
+          <div class="card-head">
+            <div>
+              <h3>导入参考视频，自动学习新风格</h3>
+              <p class="muted">上传 1~5 条你想模仿的爆款样片，系统将在后台静默分析节奏与结构并存为可选风格模板，直接用于创作工坊。</p>
+            </div>
+          </div>
+
+          <div class="import-form">
+            <div class="form-row-2">
+              <div class="field">
+                <label>风格名称</label>
+                <input type="text" id="newStyleName" placeholder="例如：柴犬露营烤肉 / 宫廷猫短剧" />
+              </div>
+              <div class="field">
+                <label>画面补充要求（选填）</label>
+                <input type="text" id="newStyleNote" placeholder="例如：主角换为柴犬，场景为雪地帐篷" />
+              </div>
+            </div>
+            <div class="upload-drop" id="styleDropArea">
+              <input type="file" id="styleVideoFiles" accept="video/*" multiple />
+              <div class="upload-text" id="styleFilesLabel">点击选择或拖入参考视频（支持多选 .mp4 / .mov）</div>
+            </div>
+            <div class="form-actions">
+              <button class="btn btn-primary" id="importStyleBtn">开始学习并保存风格</button>
+              <span class="muted" id="importStyleStatus"></span>
+            </div>
+          </div>
+        </div>
+
+        <div class="section-header" style="margin-top:24px;">
+          <div class="section-title">已学习的风格模板</div>
+        </div>
+        <div class="styles-grid" id="stylesGrid"></div>
+      </div>
+
+      <!-- Subtab B: Voice & SFX -->
+      <div class="subtab-panel" id="subtab-audio">
+        <div class="panel-card" style="margin-bottom:18px;">
+          <div class="tts-row">
+            <select id="ttsTestSpeaker" class="select-sm">
+              <option value="silver_cat">银渐层（暴躁女声）</option>
+              <option value="orange_cat">胖橘（憨傻男声）</option>
+              <option value="rooster">大公鸡（东北口音）</option>
+              <option value="narrator">旁白</option>
+            </select>
+            <input type="text" id="ttsTestText" value="有完没完？快点火啊！" placeholder="输入短台词试听配音..." />
+            <button class="btn btn-primary" id="ttsTestBtn">试听</button>
+          </div>
+          <audio id="ttsPreviewAudio" controls style="margin-top:10px; width:100%; display:none;"></audio>
+        </div>
+
+        <div class="panel-card" style="margin-bottom:18px;">
+          <div class="mini-head">情绪 BGM（支持上传自定义音频覆盖）</div>
+          <div class="audio-grid" id="bgmGrid"></div>
+        </div>
+
+        <div class="panel-card">
+          <div class="mini-head">
+            <span>常用音效（上传真实抖音音效可显著提升质感）</span>
+            <input type="text" id="sfxSearch" class="search-input" placeholder="搜索音效..." />
+          </div>
+          <div class="audio-grid" id="sfxGrid"></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB 4: SETTINGS (Persistent API Keys with Clear Saved Badges) -->
+    <section class="tab-panel" id="tab-settings">
+      <div class="settings-top">
+        <div>
+          <h2>接口与输出配置</h2>
+          <p class="muted" id="lastSavedLabel">配置自动持久化保存在本地 data/settings.json，无需重复填写</p>
+        </div>
+        <button class="btn btn-primary" id="saveSettingsBtn">保存配置</button>
+      </div>
+
+      <div class="settings-stack">
+        <!-- 1. LLM -->
+        <div class="panel-card">
+          <div class="card-head-row">
+            <h3>1. 分镜编剧模型（LLM）</h3>
+            <div class="head-right">
+              <span class="saved-badge" id="badge-llm_api_key">未配置</span>
+              <button class="btn btn-ghost btn-sm" id="testLlmBtn">测试连通</button>
+            </div>
+          </div>
+          <div class="form-row-3">
+            <div class="field">
+              <label>模式</label>
+              <select id="setLlmProvider">
+                <option value="builtin_template">内置引擎（免费）</option>
+                <option value="openai_compatible">自定义 API（DeepSeek / 千问 / OpenAI）</option>
+              </select>
+            </div>
+            <div class="field">
+              <label>Base URL</label>
+              <input type="text" id="setLlmBaseUrl" placeholder="https://api.deepseek.com/v1" />
+            </div>
+            <div class="field">
+              <label>模型名</label>
+              <input type="text" id="setLlmModel" placeholder="deepseek-chat" />
+            </div>
+          </div>
+          <div class="field">
+            <label>API Key（已保存时留空即可保持不变）</label>
+            <div class="key-input-row">
+              <input type="password" id="setLlmKey" placeholder="输入新的 API Key..." autocomplete="off" />
+              <button class="btn btn-ghost btn-sm" type="button" onclick="clearSavedKey('llm_api_key')">清除</button>
+            </div>
+          </div>
+        </div>
+
+        <!-- 2. Image Generation Engine (Decoupled! Supports OpenAI Relay + Character Refs) -->
+        <div class="panel-card">
+          <div class="card-head-row">
+            <h3>2. 首帧生图引擎（支持角色库参考图）</h3>
+            <label class="check-pill">
+              <input type="checkbox" id="setUseCharRefs" checked />
+              <span>生图自动附带角色库参考图（锁死外貌）</span>
+            </label>
+          </div>
+
+          <div class="field">
+            <label>当前生图引擎</label>
+            <select id="setImageProvider">
+              <option value="openai_relay">中转站 OpenAI（推荐 · 支持角色参考图）</option>
+              <option value="dashscope_wanx">阿里百炼 · 通义万相 T2I</option>
+              <option value="siliconflow_image">硅基流动 SiliconFlow 生图</option>
+              <option value="custom_webhook">自定义 ComfyUI / Webhook</option>
+              <option value="preview_animatic">免费分镜文字卡（不调生图API）</option>
+            </select>
+          </div>
+
+          <div class="provider-group">
+            <div class="provider-head">
+              <span>中转站 OpenAI 生图配置（已预填你的 zapi.deuo.top）</span>
+              <div style="display:flex; gap:8px; align-items:center;">
+                <span class="saved-badge" id="badge-relay_api_key">未配置</span>
+                <button class="btn btn-ghost btn-sm" type="button" id="fetchRelayModelsBtn">拉取可用模型</button>
+              </div>
+            </div>
+            <div class="form-row-3">
+              <div class="field">
+                <label>Base URL</label>
+                <input type="text" id="setRelayBaseUrl" placeholder="https://zapi.deuo.top/v1" />
+              </div>
+              <div class="field">
+                <label>模型（Model）</label>
+                <input type="text" id="setRelayModel" list="relayModelsDatalist" placeholder="gpt-6.1-sol" />
+                <datalist id="relayModelsDatalist"></datalist>
+              </div>
+              <div class="field">
+                <label>接口协议（wire_api）</label>
+                <select id="setRelayWireApi">
+                  <option value="responses">responses（推荐 · gpt-6.1-sol / image_generation）</option>
+                  <option value="images_api">images_api（/images/edits 参考图编辑）</option>
+                  <option value="chat_completions">chat_completions（多模态对话出图）</option>
+                </select>
+              </div>
+            </div>
+            <div class="form-row-2">
+              <div class="field">
+                <label>中转站 API Key（sk-开头，留空保持已存密钥）</label>
+                <div class="key-input-row">
+                  <input type="password" id="setRelayKey" placeholder="填入 sk- 密钥后点击保存" autocomplete="off" />
+                  <button class="btn btn-ghost btn-sm" type="button" onclick="clearSavedKey('relay_api_key')">清除</button>
+                </div>
+              </div>
+              <div class="field">
+                <label>自定义请求头（JSON）</label>
+                <input type="text" id="setRelayHeaders" placeholder='{"x-openai-actor-authorization": "local-image-extension"}' />
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- 3. Video Generation Engine (Decoupled I2V) -->
+        <div class="panel-card">
+          <div class="card-head-row">
+            <h3>3. 图生视频引擎（审图满意后转动态）</h3>
+            <label class="check-pill">
+              <input type="checkbox" id="setLowCostHybrid" />
+              <span>开启低成本动静混合（非关键镜仅用首帧图+运镜，省30%+费用）</span>
+            </label>
+          </div>
+
+          <div class="field">
+            <label>当前视频引擎</label>
+            <select id="setVideoProvider">
+              <option value="volc_seedance">Seedance 图生视频 API（推荐最低价 · 支持 2.5 Flash）</option>
+              <option value="dashscope_wanx">阿里百炼 · 通义万相 I2V（无声版 ¥0.15/秒）</option>
+              <option value="kling_api">可灵 Kling I2V API</option>
+              <option value="custom_webhook">本地 ComfyUI / 自定义 Webhook</option>
+              <option value="manual_only">仅手动批量导入视频（零 API 费）</option>
+            </select>
+          </div>
+
+          <div class="provider-group">
+            <div class="provider-head">
+              <span>Seedance API（支持火山方舟官方及兼容中转地址）</span>
+              <span class="saved-badge" id="badge-seedance_api_key">未配置</span>
+            </div>
+            <div class="form-row-3">
+              <div class="field">
+                <label>Base URL</label>
+                <input type="text" id="setSeedanceBaseUrl" placeholder="https://ark.cn-beijing.volces.com/api/v3" />
+              </div>
+              <div class="field">
+                <label>模型 ID（如 doubao-seedance-2-5-flash）</label>
+                <input type="text" id="setSeedanceModel" placeholder="doubao-seedance-2-5-flash" />
+              </div>
+              <div class="field">
+                <label>分辨率</label>
+                <select id="setSeedanceRes">
+                  <option value="480p">480p（最省钱）</option>
+                  <option value="720p">720p（推荐）</option>
+                  <option value="1080p">1080p（高清）</option>
+                </select>
+              </div>
+            </div>
+            <div class="form-row-2">
+              <div class="field">
+                <label>Seedance API Key（留空保持已存密钥）</label>
+                <div class="key-input-row">
+                  <input type="password" id="setSeedanceKey" placeholder="输入 Seedance API Key 后点击保存" autocomplete="off" />
+                  <button class="btn btn-ghost btn-sm" type="button" onclick="clearSavedKey('seedance_api_key')">清除</button>
+                </div>
+              </div>
+              <div class="field" style="display:flex; align-items:flex-end; padding-bottom:6px;">
+                <label class="check-pill">
+                  <input type="checkbox" id="setSeedanceAudio" />
+                  <span>生成原生同步音频（关闭更省钱，用本地免费音效）</span>
+                </label>
+              </div>
+            </div>
+          </div>
+
+          <div class="provider-group">
+            <div class="provider-head">
+              <span>阿里百炼 DashScope（通义万相 I2V / T2I）</span>
+              <span class="saved-badge" id="badge-dashscope_api_key">未配置</span>
+            </div>
+            <div class="form-row-3">
+              <div class="field">
+                <label>DashScope API Key</label>
+                <div class="key-input-row">
+                  <input type="password" id="setDashscopeKey" placeholder="留空保持已存密钥..." autocomplete="off" />
+                  <button class="btn btn-ghost btn-sm" type="button" onclick="clearSavedKey('dashscope_api_key')">清除</button>
+                </div>
+              </div>
+              <div class="field">
+                <label>万相生图模型</label>
+                <input type="text" id="setDashscopeT2i" placeholder="wanx2.1-t2i-turbo" />
+              </div>
+              <div class="field">
+                <label>万相图生视频模型（已默认无声省半价）</label>
+                <input type="text" id="setDashscopeI2v" placeholder="wan2.6-i2v-flash" />
+              </div>
+            </div>
+          </div>
+
+          <div class="provider-group">
+            <div class="provider-head">
+              <span>可灵 Kling / 硅基流动 / 本地 ComfyUI Webhook</span>
+              <span class="saved-badge" id="badge-kling_access_key">未配置</span>
+            </div>
+            <div class="form-row-2">
+              <div class="field">
+                <label>可灵 Access Key / Secret Key</label>
+                <div class="key-input-row">
+                  <input type="password" id="setKlingAk" placeholder="Access Key" autocomplete="off" />
+                  <input type="password" id="setKlingSk" placeholder="Secret Key" autocomplete="off" />
+                </div>
+              </div>
+              <div class="field">
+                <label>硅基流动 Key / ComfyUI Webhook URL</label>
+                <div class="key-input-row">
+                  <input type="password" id="setSiliconKey" placeholder="SiliconFlow sk-..." autocomplete="off" />
+                  <input type="text" id="setWebhookUrl" placeholder="http://127.0.0.1:8188/mewflows" />
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- 4. Output & Audio -->
+        <div class="panel-card">
+          <div class="card-head-row">
+            <h3>4. 配音、混音与成片输出</h3>
+          </div>
+          <div class="form-row-4">
+            <div class="field">
+              <label>配音引擎</label>
+              <select id="setTtsProvider">
+                <option value="edge_tts">Edge-TTS（免费）</option>
+                <option value="openai_tts">OpenAI 兼容 TTS</option>
+              </select>
+            </div>
+            <div class="field">
+              <label>人声音量</label>
+              <input type="number" step="0.05" id="setVoiceVol" />
+            </div>
+            <div class="field">
+              <label>音效音量</label>
+              <input type="number" step="0.05" id="setSfxVol" />
+            </div>
+            <div class="field">
+              <label>BGM 音量</label>
+              <input type="number" step="0.02" id="setBgmVol" />
+            </div>
+          </div>
+          <div class="composer-opts" style="margin-top:8px;">
+            <label class="check-pill">
+              <input type="checkbox" id="setBurnSubs" />
+              <span>自动烧录抖音花字字幕</span>
+            </label>
+            <label class="check-pill">
+              <input type="checkbox" id="setExportJianying" />
+              <span>自动导出剪映专业版草稿</span>
+            </label>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <div class="toast" id="toast"></div>
+
+  <!-- Video Preview Modal -->
+  <div class="modal-mask" id="videoModal" style="display:none;" onclick="if(event.target===this) closeVideoModal()">
+    <div class="modal-card">
+      <div class="modal-head">
+        <span id="modalTitle">成片预览</span>
+        <button class="btn btn-ghost btn-sm" onclick="closeVideoModal()">关闭</button>
+      </div>
+      <video id="modalVideo" controls autoplay playsinline></video>
+    </div>
+  </div>
+
+  <!-- Image Lightbox Modal -->
+  <div class="modal-mask" id="imageModal" style="display:none;" onclick="if(event.target===this) closeImageModal()">
+    <div class="modal-card">
+      <div class="modal-head">
+        <span id="imgModalTitle">首帧图预览</span>
+        <div style="display:flex; gap:8px;">
+          <a id="imgModalDownload" class="btn btn-primary btn-sm" href="#" download>下载原图</a>
+          <button class="btn btn-ghost btn-sm" onclick="closeImageModal()">关闭</button>
+        </div>
+      </div>
+      <img id="imgModalEl" style="max-height:78vh; max-width:85vw; border-radius:12px;" />
+    </div>
+  </div>
+
+  <script src="/static/app.js?v=3.0"></script>
+</body>
+</html>
