@@ -8,7 +8,7 @@ from typing import Any, Dict, List, Optional
 
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, PlainTextResponse
+from fastapi.responses import FileResponse, PlainTextResponse, Response
 from fastapi.staticfiles import StaticFiles
 from openai import AsyncOpenAI
 from pydantic import BaseModel
@@ -38,6 +38,14 @@ from backend.engine.character_store import (
     set_character_reference_image,
     upsert_character,
 )
+from backend.engine.free_sfx_store import (
+    fetch_free_sfx_bytes,
+    find_best_free_sfx_for_tag,
+    get_free_sfx_meta,
+    import_free_sfx_to_library,
+    install_curated_starter_pack,
+    search_free_sfx,
+)
 from backend.engine.idea_generator import brainstorm_ideas
 from backend.engine.jianying_exporter import (
     build_image_prompts_text,
@@ -56,6 +64,7 @@ from backend.engine.pipeline import (
     run_stage_videos,
     save_project,
     trigger_project_pipeline_bg,
+    trigger_retry_failed_bg,
     trigger_stage_images_bg,
     trigger_stage_videos_bg,
 )
@@ -534,6 +543,166 @@ async def preview_tts(req: TTSPreviewReq) -> Dict[str, Any]:
     return {"ok": True, "url": "/assets/tts_preview.mp3"}
 
 
+# ---------------- Open-Source CC0 Free-SFX Library (7,863 Sounds) ----------------
+
+@app.get("/api/free-sfx/meta")
+async def api_free_sfx_meta() -> Dict[str, Any]:
+    return get_free_sfx_meta()
+
+
+@app.get("/api/free-sfx/search")
+async def api_free_sfx_search(
+    q: str = "",
+    source: str = "",
+    category: str = "",
+    max_dur: float = 0.0,
+    limit: int = 36,
+    offset: int = 0,
+) -> Dict[str, Any]:
+    return search_free_sfx(
+        query=q,
+        source=source,
+        category=category,
+        max_dur=max_dur,
+        limit=limit,
+        offset=offset,
+    )
+
+
+@app.get("/api/free-sfx/stream")
+async def api_free_sfx_stream(path: str):
+    try:
+        raw = await fetch_free_sfx_bytes(path)
+    except Exception as exc:
+        raise HTTPException(400, str(exc))
+    ext = Path(path).suffix.lower()
+    mime = {
+        ".mp3": "audio/mpeg",
+        ".wav": "audio/wav",
+        ".ogg": "audio/ogg",
+        ".flac": "audio/flac",
+        ".m4a": "audio/mp4",
+    }.get(ext, "application/octet-stream")
+    return Response(content=raw, media_type=mime)
+
+
+class FreeSfxImportReq(BaseModel):
+    rel_path: str
+    kind: str = "sfx"
+    target_tag: str = ""
+    custom_name: str = ""
+    role: str = "spot"
+    project_id: Optional[str] = None
+
+
+@app.post("/api/free-sfx/import")
+async def api_free_sfx_import(req: FreeSfxImportReq) -> Dict[str, Any]:
+    try:
+        res = await import_free_sfx_to_library(
+            rel_path=req.rel_path,
+            kind=req.kind,
+            target_tag=req.target_tag,
+            custom_name=req.custom_name,
+            role=req.role,
+        )
+    except Exception as exc:
+        raise HTTPException(400, str(exc))
+
+    remixed_shots: List[int] = []
+    project_data = None
+    if req.project_id:
+        proj = load_project(req.project_id)
+        if proj:
+            pdir = project_dir_for(req.project_id)
+            tag = res["tag"]
+            raw_t = (req.target_tag or "").strip()
+            for s in proj.shots:
+                used = False
+                new_tags = []
+                for t in s.sfx_tags or []:
+                    if t == raw_t or t == tag or match_sfx_tag_smart(t) in (raw_t, tag):
+                        new_tags.append(tag)
+                        used = True
+                    else:
+                        new_tags.append(t)
+                for c in s.cues or []:
+                    if c.sfx_tag and (c.sfx_tag == raw_t or c.sfx_tag == tag or match_sfx_tag_smart(c.sfx_tag) in (raw_t, tag)):
+                        c.sfx_tag = tag
+                        used = True
+                if used:
+                    s.sfx_tags = list(dict.fromkeys(new_tags))
+                    await build_shot_audio(s, pdir, auto_ai_sfx=False)
+                    remixed_shots.append(s.shot_id)
+            save_project(proj)
+            project_data = _project_payload(proj)
+
+    return {"ok": True, "imported": res, "remixed_shots": remixed_shots, "project": project_data}
+
+
+class StarterPackReq(BaseModel):
+    include_bgm: bool = True
+    only_missing: bool = True
+
+
+@app.post("/api/free-sfx/install-starter-pack")
+async def api_install_free_sfx_starter_pack(req: StarterPackReq) -> Dict[str, Any]:
+    return await install_curated_starter_pack(include_bgm=req.include_bgm, only_missing=req.only_missing)
+
+
+@app.post("/api/projects/{project_id}/autofill-free-sfx")
+async def api_autofill_project_free_sfx(project_id: str) -> Dict[str, Any]:
+    """Auto-fill missing SFX in a project from the 7,863 CC0 open-source library and remix affected shots."""
+    proj = load_project(project_id)
+    if not proj:
+        raise HTTPException(404, "项目不存在")
+    report = analyze_project_sfx_match(proj.shots)
+    missing = report.get("missing") or []
+    if not missing:
+        return {"ok": True, "filled": [], "skipped": [], "remixed_shots": [], "project": _project_payload(proj)}
+
+    filled: List[str] = []
+    skipped: List[str] = []
+    filled_tags = set()
+
+    for m in missing:
+        tag = m["tag"]
+        best_path = find_best_free_sfx_for_tag(tag, m.get("name", ""))
+        if not best_path:
+            skipped.append(m.get("name", tag))
+            continue
+        try:
+            await import_free_sfx_to_library(
+                rel_path=best_path,
+                kind="sfx",
+                target_tag=tag,
+                custom_name=m.get("name", tag),
+                role=m.get("role", "spot"),
+            )
+            filled.append(m.get("name", tag))
+            filled_tags.add(tag)
+        except Exception:
+            skipped.append(m.get("name", tag))
+
+    remixed_shots: List[int] = []
+    if filled_tags:
+        pdir = project_dir_for(project_id)
+        for s in proj.shots:
+            tags_in_shot = set(match_sfx_tag_smart(t) for t in (s.sfx_tags or []))
+            tags_in_shot.update(match_sfx_tag_smart(c.sfx_tag) for c in (s.cues or []) if c.sfx_tag)
+            if tags_in_shot & filled_tags:
+                await build_shot_audio(s, pdir, auto_ai_sfx=False)
+                remixed_shots.append(s.shot_id)
+        save_project(proj)
+
+    return {
+        "ok": True,
+        "filled": filled,
+        "skipped": skipped,
+        "remixed_shots": remixed_shots,
+        "project": _project_payload(proj),
+    }
+
+
 # ---------------- Projects & Batch Factory ----------------
 
 def _project_payload(proj) -> Dict[str, Any]:
@@ -737,6 +906,7 @@ class ShotUpdateReq(BaseModel):
     subtitle_text: Optional[str] = None
     subtitle_style: Optional[str] = None
     sfx_tags: Optional[list[str]] = None
+    cues: Optional[list[Dict[str, Any]]] = None
     bgm_mood: Optional[str] = None
     use_ai_video: Optional[bool] = None
 
@@ -754,6 +924,9 @@ async def api_update_shot(project_id: str, shot_id: int, req: ShotUpdateReq):
         updates["sfx_tags"] = list(dict.fromkeys(
             match_sfx_tag_smart(t) for t in updates["sfx_tags"] if match_sfx_tag_smart(t)
         ))
+    if "cues" in updates and isinstance(updates["cues"], list):
+        from backend.models import ShotCue
+        updates["cues"] = [ShotCue(**c) for c in updates["cues"] if isinstance(c, dict)]
     for k, v in updates.items():
         setattr(shot, k, v)
     proj.target_duration_sec = round(sum(s.duration_sec for s in proj.shots), 1)
@@ -862,6 +1035,31 @@ async def api_regen_shot_image_only(project_id: str, shot_id: int):
     await generate_shot_image_only(shot, proj, project_dir_for(project_id), force_regenerate=True)
     save_project(proj)
     return _project_payload(proj)
+
+
+@app.post("/api/projects/{project_id}/shots/{shot_id}/regenerate-video")
+async def api_regen_shot_video_only(project_id: str, shot_id: int):
+    """Force-regenerate ONLY the AI video clip of one specific shot without touching any other shots."""
+    proj = load_project(project_id)
+    if not proj:
+        raise HTTPException(404, "项目不存在")
+    shot = next((s for s in proj.shots if s.shot_id == shot_id), None)
+    if not shot:
+        raise HTTPException(404, "镜头不存在")
+    from backend.engine.visual_engine import generate_shot_video_from_image
+    await generate_shot_video_from_image(shot, proj, project_dir_for(project_id), force_regenerate=True)
+    save_project(proj)
+    return _project_payload(proj)
+
+
+@app.post("/api/projects/{project_id}/retry-failed")
+async def api_retry_failed_shots(project_id: str):
+    """Retry ONLY shots that failed image or video generation."""
+    proj = load_project(project_id)
+    if not proj:
+        raise HTTPException(404, "项目不存在")
+    trigger_retry_failed_bg(project_id)
+    return {"ok": True, "project_id": project_id}
 
 
 def _natural_sort_key(name: str):

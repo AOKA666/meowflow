@@ -15,6 +15,7 @@ assets/characters/
 assets/tts_preview.mp3
 assets/.real_audio_manifest.json
 assets/.custom_sfx_catalog.json
+assets/_free_sfx_preview_cache/
 
 # Python & IDE caches
 __pycache__/

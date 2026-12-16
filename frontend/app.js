@@ -7,6 +7,10 @@ const state = {
   projects: [],
   settings: null,
   audioLib: null,
+  freeSfxMeta: null,
+  freeSfxOffset: 0,
+  freeSfxTotal: 0,
+  freeSfxModalCtx: null,
   currentProjectId: null,
   renderedEditorPid: null,
   shotSigs: {},
@@ -314,6 +318,7 @@ $("importStyleBtn").addEventListener("click", async () => {
 function statusPill(status) {
   const map = {
     completed: ["已完成", "pill-green"],
+    partial_failed: ["部分失败", "pill-red"],
     failed: ["失败", "pill-red"],
     draft: ["仅分镜", "pill-gray"],
     queued: ["排队中", "pill-orange"],
@@ -375,13 +380,19 @@ function renderProjectsGrid() {
           : hitSfx > 0
             ? `<span class="pill pill-green" title="全部 ${hitSfx} 种音效已自动命中本地真实音效库">✓ 音效齐全</span>`
             : "";
+      const pacingMap = {
+        benchmark_10_15s: "10-15s长段",
+        happywan_45s: "HappyWan 45s",
+        short_5s: "5s切片",
+      };
+      const pacingLabel = pacingMap[p.pacing_mode] || "长段";
       const runBtnText = isSemi ? "生成首帧与配音" : "全自动生成";
       return `
       <div class="proj-card">
         <div class="proj-top">
           <div>
             <div class="proj-title">${escapeHtml(p.title)}</div>
-            <div class="proj-meta">${p.shots.length} 镜 · ${p.target_duration_sec}s · ${escapeHtml(p.style_name || "默认风格")}</div>
+            <div class="proj-meta">${p.shots.length} 段 · ${p.target_duration_sec}s · ${pacingLabel} · ${escapeHtml(p.style_name || "默认风格")}</div>
           </div>
           <div style="display:flex; gap:5px; align-items:center; flex-shrink:0; flex-wrap:wrap; justify-content:flex-end;">
             ${sfxBadge}
@@ -520,18 +531,22 @@ function renderIdeasList() {
           <input type="text" class="idea-title-input" value="${escapeAttr(it.title)}" placeholder="吸睛标题" oninput="editIdea(${idx}, 'title', this.value)" />
           <button type="button" class="btn btn-danger-text btn-sm" onclick="removeIdea(${idx})" title="移除">移除</button>
         </div>
+        <div class="idea-punchline-row">
+          <label>核心槽点 / 因果闭环</label>
+          <input type="text" value="${escapeAttr(it.punchline || "")}" placeholder="一句话说明：前文埋了什么因、结尾收了什么果、观众为什么会笑/吐槽" oninput="editIdea(${idx}, 'punchline', this.value)" />
+        </div>
         <div class="idea-beats">
           <div class="idea-beat-field">
-            <label>开场钩子</label>
-            <input type="text" value="${escapeAttr(it.hook)}" oninput="editIdea(${idx}, 'hook', this.value)" />
+            <label>开场钩子（埋伏笔）</label>
+            <textarea rows="2" oninput="editIdea(${idx}, 'hook', this.value)">${escapeHtml(it.hook || "")}</textarea>
           </div>
           <div class="idea-beat-field">
-            <label>中段翻车笑点</label>
-            <input type="text" value="${escapeAttr(it.conflict)}" oninput="editIdea(${idx}, 'conflict', this.value)" />
+            <label>中段翻车（激化矛盾）</label>
+            <textarea rows="2" oninput="editIdea(${idx}, 'conflict', this.value)">${escapeHtml(it.conflict || "")}</textarea>
           </div>
           <div class="idea-beat-field">
-            <label>神反转结局</label>
-            <input type="text" value="${escapeAttr(it.ending)}" oninput="editIdea(${idx}, 'ending', this.value)" />
+            <label>闭环结局（收回伏笔）</label>
+            <textarea rows="2" oninput="editIdea(${idx}, 'ending', this.value)">${escapeHtml(it.ending || "")}</textarea>
           </div>
         </div>
       </div>`
@@ -576,6 +591,7 @@ $("addBlankIdeaBtn").addEventListener("click", () => {
     idea_id: `custom_${Date.now()}`,
     dish: "",
     title: "",
+    punchline: "",
     hook: "",
     conflict: "",
     ending: "",
@@ -583,6 +599,12 @@ $("addBlankIdeaBtn").addEventListener("click", () => {
   });
   renderIdeasList();
 });
+
+function selectedPacingPayload() {
+  const pm = $("batchPacingMode")?.value || "benchmark_10_15s";
+  const count = pm === "happywan_45s" ? 2 : pm === "short_5s" ? 10 : 7;
+  return { pacing_mode: pm, shot_count: count };
+}
 
 $("confirmBatchBtn").addEventListener("click", async () => {
   const confirmed = state.ideas.filter((i) => i.selected && i.dish.trim());
@@ -592,6 +614,7 @@ $("confirmBatchBtn").addEventListener("click", async () => {
   btn.disabled = true;
   btn.textContent = "正在按已选创意启动批量生成...";
   try {
+    const pacing = selectedPacingPayload();
     const res = await api("/api/projects/batch", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -600,7 +623,8 @@ $("confirmBatchBtn").addEventListener("click", async () => {
         style_id: $("batchStyleSelect").value || "builtin_orange_cat_cooking",
         auto_run: $("chkAutoRun").checked,
         production_mode: state.productionMode,
-        shot_count: parseInt($("batchShotCount").value, 10),
+        pacing_mode: pacing.pacing_mode,
+        shot_count: pacing.shot_count,
         use_llm: true,
         include_cat_litter_scoop: $("chkCatScoop").checked,
         include_maotai_prop: $("chkCatScoop").checked,
@@ -635,6 +659,7 @@ $("launchBatchBtn").addEventListener("click", async () => {
   btn.disabled = true;
   btn.textContent = "生成中...";
   try {
+    const pacing = selectedPacingPayload();
     const res = await api("/api/projects/batch", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -643,7 +668,8 @@ $("launchBatchBtn").addEventListener("click", async () => {
         style_id: $("batchStyleSelect").value || "builtin_orange_cat_cooking",
         auto_run: $("chkManualAutoRun").checked,
         production_mode: state.productionMode,
-        shot_count: parseInt($("batchShotCount").value, 10),
+        pacing_mode: pacing.pacing_mode,
+        shot_count: pacing.shot_count,
         use_llm: true,
         include_cat_litter_scoop: true,
         include_maotai_prop: true,
@@ -718,22 +744,42 @@ function shotSignature(s, updatedAt) {
 
 function updateLiveBanner(proj) {
   const banner = $("editorLiveBanner");
+  const retryBtn = $("retryFailedBtn");
   const active = ["queued", "scripting", "voicing", "visualizing", "composing"].includes(proj.status);
   const logs = proj.logs || [];
   const lastLog = logs.length ? logs[logs.length - 1] : "";
+  const failedCount = (proj.shots || []).filter((s) => s.status === "failed" || Boolean(s.error_message)).length;
+  const isPartialOrFailed = proj.status === "failed" || proj.status === "partial_failed" || failedCount > 0;
 
-  if (active || proj.status === "failed" || (proj.current_step && (proj.current_step.includes("等待审图") || proj.current_step.includes("等待手动上传")))) {
+  if (retryBtn) {
+    retryBtn.style.display = !active && failedCount > 0 ? "inline-flex" : "none";
+    retryBtn.textContent = `🔄 仅重试失败镜头 (${failedCount})`;
+  }
+
+  if (active || isPartialOrFailed || (proj.current_step && (proj.current_step.includes("等待审图") || proj.current_step.includes("等待手动上传")))) {
     banner.style.display = "flex";
-    banner.classList.toggle("done", !active && proj.status !== "failed");
+    banner.classList.toggle("done", !active && !isPartialOrFailed);
     $("liveStepText").textContent = proj.current_step || "处理中...";
     $("livePctText").textContent = `${proj.progress}%`;
     $("liveProgBar").style.width = `${proj.progress}%`;
-    $("liveProgBar").classList.toggle("done", !active && proj.status !== "failed");
+    $("liveProgBar").classList.toggle("done", !active && !isPartialOrFailed);
     $("liveLogText").textContent = lastLog;
   } else {
     banner.style.display = "none";
   }
 }
+
+$("retryFailedBtn").addEventListener("click", async () => {
+  if (!state.currentProjectId) return;
+  try {
+    await saveAllShotsSilent(state.currentProjectId);
+    await api(`/api/projects/${state.currentProjectId}/retry-failed`, { method: "POST" });
+    showToast("已启动失败镜头专项重试（跳过已成功镜头）");
+    await loadProjects();
+  } catch (e) {
+    showToast(`启动重试失败：${e.message}`);
+  }
+});
 
 function updateEditorModeUI(proj) {
   const mode = proj.production_mode === "full_auto" ? "full_auto" : "semi_auto";
@@ -805,7 +851,11 @@ function buildShotThumbHtml(s, projectId, bustKey) {
 function buildMediaBadgeHtml(s) {
   const isRealImg = s.image_path && (s.image_path.includes("_custom") || s.image_path.includes("_keyframe"));
   if (s.status === "generating") return `<span class="pill pill-orange">生成中...</span>`;
+  if (s.status === "failed") return `<span class="pill pill-red">生成失败(可重试)</span>`;
   if (s.video_path) return `<span class="pill pill-green">视频已就绪</span>`;
+  if (state.settings?.low_cost_hybrid_mode && !s.use_ai_video) {
+    return `<span class="pill pill-gray" title="已开启省钱动静混合，该镜跳过视频 API 使用静态运镜">静态运镜（已省视频费）</span>`;
+  }
   if (isRealImg) return `<span class="pill pill-orange">首帧图已就绪</span>`;
   return `<span class="pill pill-gray">分镜卡</span>`;
 }
@@ -853,6 +903,7 @@ function renderSfxMatchPanel(proj) {
           </div>
           <div class="sfx-miss-actions">
             ${remapHtml}
+            <button type="button" class="btn btn-ghost btn-sm" onclick="openFreeSfxPicker({kind:'sfx', targetTag:'${escapeAttr(m.tag)}', targetName:'${escapeAttr(m.name)}', role:'${escapeAttr(m.role || "spot")}', projectId:'${proj.project_id}', initialQuery:'${escapeAttr(m.tag)}'})">🔍 CC0库</button>
             <label class="btn btn-primary btn-sm" style="cursor:pointer;">
               上传并复用
               <input type="file" accept="audio/*" style="display:none;" onchange="uploadMissingSfx('${proj.project_id}', '${escapeAttr(m.tag)}', '${escapeAttr(m.name)}', '${escapeAttr(m.role || "spot")}', this)" />
@@ -864,11 +915,41 @@ function renderSfxMatchPanel(proj) {
 
   panel.innerHTML = `
     <div class="sfx-match-head">
-      <div class="sfx-match-title">⚠️ 音效库自动匹配：已命中 ${sm.matched_count} 种，另有 <strong>${sm.missing_count} 种</strong>未在本地音效库找到（上传一次后全片及后续作品永久复用）</div>
-      <button type="button" class="btn btn-ghost btn-sm" onclick="openAudioLibraryTab()">打开音效库</button>
+      <div class="sfx-match-title">⚠️ 音效库自动匹配：已命中 ${sm.matched_count} 种，另有 <strong>${sm.missing_count} 种</strong>未在本地音效库找到（可从 7,863 条 CC0 库一键补齐，或上传一次永久复用）</div>
+      <div style="display:flex; gap:6px; flex-wrap:wrap;">
+        <button type="button" class="btn btn-primary btn-sm" onclick="autofillProjectFreeSfx('${proj.project_id}', this)">🌐 从 7,863 CC0 库一键补齐</button>
+        <button type="button" class="btn btn-ghost btn-sm" onclick="openAudioLibraryTab()">打开音效库</button>
+      </div>
     </div>
     <div class="sfx-miss-grid">${rowsHtml}</div>`;
 }
+
+window.autofillProjectFreeSfx = async (pid, btn) => {
+  if (btn) {
+    btn.disabled = true;
+    btn.textContent = "正在从 CC0 开源库匹配下载...";
+  }
+  try {
+    const res = await api(`/api/projects/${pid}/autofill-free-sfx`, { method: "POST" });
+    state.audioLib = null;
+    if (res.project) renderEditor(res.project);
+    const hitCnt = (res.filled || []).length;
+    const skipCnt = (res.skipped || []).length;
+    showToast(
+      hitCnt > 0
+        ? `✓ 已从 7,863 CC0 库自动下载并永久入库 ${hitCnt} 种音效，重混 ${(res.remixed_shots || []).length} 个镜头${skipCnt ? `（剩余 ${skipCnt} 种可点「🔍 CC0库」手动挑选或上传）` : "！"}`
+        : "未自动匹配到可用项，可点每条旁的「🔍 CC0库」自由搜选或上传本地文件"
+    );
+    loadProjects();
+  } catch (e) {
+    showToast(`自动补齐失败：${e.message}`);
+  } finally {
+    if (btn) {
+      btn.disabled = false;
+      btn.textContent = "🌐 从 7,863 CC0 库一键补齐";
+    }
+  }
+};
 
 function buildShotSfxChipsHtml(proj, shotId) {
   const list = proj.sfx_match?.shot_sfx_status?.[String(shotId)] || [];
@@ -1021,11 +1102,19 @@ function renderEditor(proj) {
       const thumb = buildShotThumbHtml(s, proj.project_id, renderBust);
       const mediaBadge = buildMediaBadgeHtml(s);
 
+      const cuesPreviewHtml = (s.cues && s.cues.length)
+        ? `<div style="margin-top:8px; padding:7px 9px; border-radius:8px; background:var(--surface); border:1px solid var(--border); font-size:11.5px; color:var(--muted);">
+             <strong style="color:var(--text);">段内多时间点卡点 (${s.cues.length} 个)：</strong>
+             ${s.cues.map((c) => `<span style="margin-right:8px;">[${Number(c.at_sec || 0).toFixed(1)}s] ${escapeHtml(c.subtitle_text || c.dialogue || c.sfx_tag || "踩点")}</span>`).join("")}
+           </div>`
+        : "";
+
       return `
       <div class="shot-card" data-shot-id="${s.shot_id}">
         <div class="shot-left">
           <div class="shot-thumb" title="点击查看大图">${thumb}</div>
           <button class="btn btn-ghost btn-sm" onclick="regenShotImageOnly('${proj.project_id}', ${s.shot_id})">重画首帧</button>
+          <button class="btn btn-ghost btn-sm" onclick="regenShotVideoOnly('${proj.project_id}', ${s.shot_id})">重转视频</button>
           <label class="btn btn-ghost btn-sm" style="cursor:pointer;">
             上传视频/换图
             <input type="file" accept="video/*,image/*" style="display:none;" onchange="uploadShotMedia('${proj.project_id}', ${s.shot_id}, this)" />
@@ -1040,7 +1129,7 @@ function renderEditor(proj) {
               <span class="shot-badge-slot">${mediaBadge}</span>
             </div>
             <div style="display:flex; gap:6px; align-items:center;">
-              <input type="number" step="0.5" min="2" max="15" value="${s.duration_sec}" class="f-dur" style="width:62px; padding:4px 6px;" title="秒" />
+              <input type="number" step="0.5" min="2" max="45" value="${s.duration_sec}" class="f-dur" style="width:66px; padding:4px 6px;" title="秒（支持 5-45s）" />
               <button class="btn btn-primary btn-sm" onclick="saveShot('${proj.project_id}', ${s.shot_id})">保存</button>
             </div>
           </div>
@@ -1096,6 +1185,7 @@ function renderEditor(proj) {
                 <input type="text" class="f-sfx" value="${escapeAttr((s.sfx_tags || []).join(", "))}" />
               </div>
             </div>
+            ${cuesPreviewHtml}
           </details>
 
           <div class="shot-sfx-bar">${buildShotSfxChipsHtml(proj, s.shot_id)}</div>
@@ -1263,6 +1353,84 @@ window.regenShotImageOnly = async (pid, shotId) => {
   }
 };
 
+window.regenShotVideoOnly = async (pid, shotId) => {
+  const card = document.querySelector(`.shot-card[data-shot-id="${shotId}"]`);
+  if (card) {
+    const thumb = card.querySelector(".shot-thumb");
+    if (thumb) thumb.innerHTML = `<span style="color:#fdba74;">⏳ 转视频中...</span>`;
+  }
+  showToast(`正在按最新视频 Prompt 与时长强制重转镜头 #${shotId}...`);
+  try {
+    await saveShotSilent(pid, shotId);
+    const proj = await api(`/api/projects/${pid}/shots/${shotId}/regenerate-video`, { method: "POST" });
+    delete state.shotSigs[shotId];
+    patchEditorLive(proj);
+    const sh = (proj.shots || []).find((x) => x.shot_id === shotId);
+    if (sh?.error_message) {
+      showToast(`镜头 #${shotId} 重转异常：${sh.error_message}`);
+    } else {
+      showToast(`✓ 镜头 #${shotId} 视频已独立重转完成（其他镜头未受影响）`);
+    }
+  } catch (e) {
+    showToast(`重转视频失败：${e.message}`);
+  }
+};
+
+function estimateVideoCostSummary(proj) {
+  const s = state.settings || {};
+  const hybrid = Boolean(s.low_cost_hybrid_mode);
+  const shots = proj?.shots || [];
+  let skipExisting = 0;
+  let skipStatic = 0;
+  let genCount = 0;
+  let genSec = 0;
+
+  shots.forEach((sh) => {
+    const card = document.querySelector(`.shot-card[data-shot-id="${sh.shot_id}"]`);
+    const dur = card ? (parseFloat(card.querySelector(".f-dur")?.value) || sh.duration_sec || 10) : (sh.duration_sec || 10);
+    const useAi = card ? Boolean(card.querySelector(".f-aivid")?.checked) : sh.use_ai_video !== false;
+    if (sh.video_path) {
+      skipExisting += 1;
+    } else if (hybrid && !useAi) {
+      skipStatic += 1;
+    } else {
+      genCount += 1;
+      genSec += dur;
+    }
+  });
+
+  const provider = s.video_provider || "volc_seedance";
+  let rateMin = 0.15, rateMax = 0.60, label = provider;
+  if (provider === "dashscope_wanx") {
+    const isAud = Boolean(s.dashscope_audio);
+    const is1080 = (s.dashscope_resolution || "720P").toUpperCase() === "1080P";
+    rateMin = (is1080 ? 0.25 : 0.15) * (isAud ? 2 : 1);
+    rateMax = rateMin * 1.15;
+    label = `阿里百炼 ${s.dashscope_i2v_model || "wan2.6-i2v-flash"} (${s.dashscope_resolution || "720P"} · ${isAud ? "有声" : "无声省半价"})`;
+  } else if (provider === "dashscope_happywan") {
+    const res = (s.happywan_resolution || "480P").toUpperCase();
+    const prime = (s.happywan_model || "").toLowerCase().includes("prime");
+    const base = res === "1080P" ? 1.2 : res === "720P" ? 0.6 : 0.3;
+    rateMin = base * (prime ? 1.5 : 1.0);
+    rateMax = rateMin;
+    label = `阿里百炼 ${s.happywan_model || "happywan"} (${res} · 原生音画)`;
+  } else if (provider === "volc_seedance") {
+    const res = (s.seedance_resolution || "720p").toLowerCase();
+    rateMin = res === "480p" ? 0.05 : 0.10;
+    rateMax = res === "480p" ? 0.44 : 0.99;
+    label = `Seedance ${s.seedance_model || "doubao-seedance-2-5-flash"} (${res})`;
+  } else if (provider === "kling_api") {
+    rateMin = 0.15; rateMax = 0.65; label = "可灵 Kling API";
+  } else {
+    rateMin = 0; rateMax = 0; label = provider === "custom_webhook" ? "本地 ComfyUI / Webhook" : "仅手动导入";
+  }
+
+  const low = (genSec * rateMin).toFixed(2);
+  const high = (genSec * rateMax).toFixed(2);
+  const costText = rateMax === 0 ? "¥0（无云端视频 API 费用）" : (low === high ? `约 ¥${low}` : `约 ¥${low} ~ ¥${high}（依渠道折扣浮动）`);
+  return { skipExisting, skipStatic, genCount, genSec: Math.round(genSec), label, costText };
+}
+
 $("apiGenImagesTopBtn").addEventListener("click", async () => {
   if (!state.currentProjectId) return;
   try {
@@ -1277,7 +1445,17 @@ $("apiGenImagesTopBtn").addEventListener("click", async () => {
 
 $("apiGenVideosTopBtn").addEventListener("click", async () => {
   if (!state.currentProjectId) return;
-  if (!confirm("确认所有首帧图已检查无误，开始调用图生视频 API 并合成成片？")) return;
+  const proj = state.projects.find((p) => p.project_id === state.currentProjectId);
+  const est = estimateVideoCostSummary(proj);
+  const staticLine = est.skipStatic > 0 ? `\n• 静态运镜跳过：${est.skipStatic} 镜（不扣视频费）` : "";
+  const msg =
+    `【转视频账单确认】\n` +
+    `• 将跳过已有视频：${est.skipExisting} 镜（不重复扣费）${staticLine}\n` +
+    `• 本次新生成视频：${est.genCount} 镜（共约 ${est.genSec} 秒）\n` +
+    `• 当前引擎：${est.label}\n` +
+    `• 预估费用：${est.costText}\n\n` +
+    `确认开始批量转视频并合成 9:16 成片？`;
+  if (!confirm(msg)) return;
   try {
     await saveAllShotsSilent(state.currentProjectId);
     await api(`/api/projects/${state.currentProjectId}/generate-videos?auto_compose=true`, { method: "POST" });
@@ -1319,10 +1497,11 @@ async function loadAudioLibrary() {
       <div class="audio-tile">
         <div class="audio-tile-top">
           <span>${escapeHtml(b.name)}</span>
-          <span class="pill ${b.is_custom ? "pill-green" : "pill-gray"}">${b.is_custom ? "真实 BGM" : "电子占位(已屏蔽)"}</span>
+          <span class="pill ${b.is_custom ? "pill-green" : "pill-gray"}">${b.is_custom ? (b.source === "free_sfx_cc0" ? "CC0真实BGM" : "真实 BGM") : "电子占位(已屏蔽)"}</span>
         </div>
-        <div class="audio-tile-btns">
+        <div class="audio-tile-btns" style="flex-wrap:wrap;">
           <button class="btn btn-ghost btn-sm" onclick="playSound('${b.url}')">试听</button>
+          <button class="btn btn-ghost btn-sm" onclick="openFreeSfxPicker({kind:'bgm', targetTag:'${b.mood}', targetName:'${escapeAttr(b.name)}', initialQuery:'music-beds'})">🔍 CC0库</button>
           <label class="btn btn-ghost btn-sm" style="cursor:pointer;">
             上传真实 BGM
             <input type="file" accept="audio/*" style="display:none;" onchange="uploadAudio('bgm','${b.mood}',this)" />
@@ -1333,7 +1512,249 @@ async function loadAudioLibrary() {
     )
     .join("");
   renderSfxList($("sfxSearch")?.value || "");
+  if (!state.freeSfxMeta) {
+    loadFreeSfxMetaAndSearch();
+  }
 }
+
+async function loadFreeSfxMetaAndSearch() {
+  try {
+    const meta = await api("/api/free-sfx/meta");
+    state.freeSfxMeta = meta;
+    if ($("freeSfxTotalLabel")) $("freeSfxTotalLabel").textContent = (meta.total_sounds || 0).toLocaleString();
+    const srcSel = $("freeSfxSource");
+    if (srcSel && srcSel.options.length <= 1) {
+      (meta.sources || []).forEach((s) => {
+        const opt = document.createElement("option");
+        opt.value = s.name;
+        opt.textContent = `${s.name} (${s.count})`;
+        srcSel.appendChild(opt);
+      });
+    }
+    const catSel = $("freeSfxCat");
+    if (catSel && catSel.options.length <= 1) {
+      (meta.categories || []).forEach((c) => {
+        const opt = document.createElement("option");
+        opt.value = c.name;
+        opt.textContent = `${c.name} (${c.count})`;
+        catSel.appendChild(opt);
+      });
+    }
+    await runFreeSfxExplorerSearch(0);
+  } catch (e) {
+    if ($("freeSfxResultInfo")) $("freeSfxResultInfo").textContent = `加载开源 CC0 目录失败：${e.message}`;
+  }
+}
+
+async function runFreeSfxExplorerSearch(offset = 0) {
+  const limit = 18;
+  state.freeSfxOffset = Math.max(0, offset);
+  const q = $("freeSfxQuery")?.value.trim() || "";
+  const source = $("freeSfxSource")?.value || "";
+  const category = $("freeSfxCat")?.value || "";
+  const maxDur = parseFloat($("freeSfxMaxDur")?.value || "0") || 0;
+  const qs = new URLSearchParams({ q, source, category, max_dur: String(maxDur), limit: String(limit), offset: String(state.freeSfxOffset) });
+  try {
+    const res = await api(`/api/free-sfx/search?${qs.toString()}`);
+    state.freeSfxTotal = res.total || 0;
+    const tokHint = res.expanded_tokens?.length ? `（匹配关键词：${res.expanded_tokens.slice(0, 6).join(", ")}）` : "";
+    if ($("freeSfxResultInfo")) {
+      $("freeSfxResultInfo").textContent = `共命中 ${state.freeSfxTotal.toLocaleString()} 条 CC0 音效${tokHint}`;
+    }
+    const grid = $("freeSfxResults");
+    if (!grid) return;
+    if (!res.items?.length) {
+      grid.innerHTML = `<div class="empty-box" style="grid-column:1/-1;">没有找到匹配的 CC0 音效，换个中英文关键词试试（如：slap、whoosh、explosion、music-beds）</div>`;
+    } else {
+      grid.innerHTML = res.items
+        .map(
+          (it) => `
+          <div class="free-sfx-item">
+            <div class="free-sfx-top">
+              <div class="free-sfx-name">${escapeHtml(it.name)}</div>
+              <span class="pill pill-gray" style="flex-shrink:0;">${it.duration_s}s</span>
+            </div>
+            <div class="free-sfx-meta">${escapeHtml(it.source)} · ${escapeHtml(it.category)} · ${escapeHtml(it.format.toUpperCase())}</div>
+            <div class="audio-tile-btns" style="margin-top:auto;">
+              <button type="button" class="btn btn-ghost btn-sm" onclick="playSound('${escapeAttr(it.stream_url)}')">▶ 试听</button>
+              <button type="button" class="btn btn-primary btn-sm" onclick="importFreeSfxDirect('${escapeAttr(it.path)}', '${escapeAttr(it.name)}', ${it.duration_s}, this)">+ 入库复用</button>
+            </div>
+          </div>`
+        )
+        .join("");
+    }
+    const pager = $("freeSfxPager");
+    if (pager) {
+      const totalPages = Math.max(1, Math.ceil(state.freeSfxTotal / limit));
+      const curPage = Math.floor(state.freeSfxOffset / limit) + 1;
+      pager.style.display = state.freeSfxTotal > limit ? "flex" : "none";
+      if ($("freeSfxPageText")) $("freeSfxPageText").textContent = `第 ${curPage} / ${totalPages} 页`;
+      if ($("freeSfxPrevBtn")) $("freeSfxPrevBtn").disabled = curPage <= 1;
+      if ($("freeSfxNextBtn")) $("freeSfxNextBtn").disabled = curPage >= totalPages;
+    }
+  } catch (e) {
+    showToast(`检索失败：${e.message}`);
+  }
+}
+
+window.importFreeSfxDirect = async (relPath, name, durSec, btn) => {
+  if (btn) {
+    btn.disabled = true;
+    btn.textContent = "下载入库中...";
+  }
+  try {
+    const res = await api("/api/free-sfx/import", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        rel_path: relPath,
+        kind: "sfx",
+        custom_name: name,
+        role: durSec >= 3.5 ? "ambient" : "spot",
+      }),
+    });
+    showToast(`✓ 已从 CC0 库永久入库「${res.imported?.name || name}」，以后免 API 直接复用！`);
+    await loadAudioLibrary();
+  } catch (e) {
+    showToast(`入库失败：${e.message}`);
+  } finally {
+    if (btn) {
+      btn.disabled = false;
+      btn.textContent = "+ 入库复用";
+    }
+  }
+};
+
+window.openFreeSfxPicker = async (ctx) => {
+  state.freeSfxModalCtx = ctx || { kind: "sfx", targetTag: "", targetName: "" };
+  const titleEl = $("freeSfxModalTitle");
+  if (titleEl) {
+    titleEl.textContent = ctx?.targetName
+      ? `为「${ctx.targetName}」从 7,863 条 CC0 库选用真实音频`
+      : "从 7,863 条开源 CC0 音效库选用";
+  }
+  const qInput = $("modalFreeSfxQuery");
+  if (qInput) qInput.value = ctx?.initialQuery || ctx?.targetName || "";
+  $("freeSfxModal").style.display = "flex";
+  await runModalFreeSfxSearch();
+};
+
+window.closeFreeSfxModal = () => {
+  $("freeSfxModal").style.display = "none";
+};
+
+async function runModalFreeSfxSearch() {
+  const q = $("modalFreeSfxQuery")?.value.trim() || "";
+  const ctx = state.freeSfxModalCtx || {};
+  const listEl = $("modalFreeSfxList");
+  const infoEl = $("modalFreeSfxInfo");
+  if (infoEl) infoEl.textContent = "正在检索 7,863 条 CC0 音效...";
+  try {
+    const qs = new URLSearchParams({ q, limit: "30", offset: "0" });
+    const res = await api(`/api/free-sfx/search?${qs.toString()}`);
+    if (infoEl) {
+      const tok = res.expanded_tokens?.length ? ` · 扩展词：${res.expanded_tokens.slice(0, 6).join(", ")}` : "";
+      infoEl.textContent = `共命中 ${res.total} 条（显示前 ${res.items.length} 条${tok}），点「▶ 试听」满意后点「✓ 选用并入库」`;
+    }
+    if (!res.items?.length) {
+      listEl.innerHTML = `<div class="empty-box" style="grid-column:1/-1;">没有匹配结果，可以改搜更通用的英文词（如 hit、slap、whoosh、water、fire、laugh、music-beds）</div>`;
+      return;
+    }
+    listEl.innerHTML = res.items
+      .map(
+        (it) => `
+        <div class="free-sfx-item">
+          <div class="free-sfx-top">
+            <div class="free-sfx-name">${escapeHtml(it.name)}</div>
+            <span class="pill pill-gray" style="flex-shrink:0;">${it.duration_s}s</span>
+          </div>
+          <div class="free-sfx-meta">${escapeHtml(it.source)} · ${escapeHtml(it.category)} · ${escapeHtml(it.format.toUpperCase())}</div>
+          <div class="audio-tile-btns" style="margin-top:auto;">
+            <button type="button" class="btn btn-ghost btn-sm" onclick="playSound('${escapeAttr(it.stream_url)}')">▶ 试听</button>
+            <button type="button" class="btn btn-primary btn-sm" onclick="pickFreeSfxFromModal('${escapeAttr(it.path)}', this)">✓ 选用并入库</button>
+          </div>
+        </div>`
+      )
+      .join("");
+  } catch (e) {
+    if (infoEl) infoEl.textContent = `检索失败：${e.message}`;
+  }
+}
+
+window.pickFreeSfxFromModal = async (relPath, btn) => {
+  const ctx = state.freeSfxModalCtx || {};
+  if (btn) {
+    btn.disabled = true;
+    btn.textContent = "下载入库中...";
+  }
+  try {
+    const res = await api("/api/free-sfx/import", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        rel_path: relPath,
+        kind: ctx.kind || "sfx",
+        target_tag: ctx.targetTag || "",
+        custom_name: ctx.targetName || "",
+        role: ctx.role || "spot",
+        project_id: ctx.projectId || null,
+      }),
+    });
+    state.audioLib = null;
+    closeFreeSfxModal();
+    if (res.project) {
+      renderEditor(res.project);
+      showToast(`✓ 已选用 CC0 音效入库「${res.imported?.name}」，并自动重混 ${(res.remixed_shots || []).length} 个镜头！`);
+      loadProjects();
+    } else {
+      showToast(`✓ 已永久入库「${res.imported?.name}」，以后直接免 API 复用！`);
+      await loadAudioLibrary();
+    }
+  } catch (e) {
+    showToast(`选用失败：${e.message}`);
+  } finally {
+    if (btn) {
+      btn.disabled = false;
+      btn.textContent = "✓ 选用并入库";
+    }
+  }
+};
+
+$("freeSfxSearchBtn")?.addEventListener("click", () => runFreeSfxExplorerSearch(0));
+$("freeSfxQuery")?.addEventListener("keydown", (e) => { if (e.key === "Enter") { e.preventDefault(); runFreeSfxExplorerSearch(0); } });
+$("freeSfxSource")?.addEventListener("change", () => runFreeSfxExplorerSearch(0));
+$("freeSfxCat")?.addEventListener("change", () => runFreeSfxExplorerSearch(0));
+$("freeSfxMaxDur")?.addEventListener("change", () => runFreeSfxExplorerSearch(0));
+$("freeSfxPrevBtn")?.addEventListener("click", () => runFreeSfxExplorerSearch(Math.max(0, state.freeSfxOffset - 18)));
+$("freeSfxNextBtn")?.addEventListener("click", () => runFreeSfxExplorerSearch(state.freeSfxOffset + 18));
+$("modalFreeSfxSearchBtn")?.addEventListener("click", runModalFreeSfxSearch);
+$("modalFreeSfxQuery")?.addEventListener("keydown", (e) => { if (e.key === "Enter") { e.preventDefault(); runModalFreeSfxSearch(); } });
+
+$("installCc0PackBtn")?.addEventListener("click", async () => {
+  const btn = $("installCc0PackBtn");
+  btn.disabled = true;
+  btn.textContent = "正在下载 CC0 精选音效与 BGM...";
+  try {
+    const res = await api("/api/free-sfx/install-starter-pack", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ include_bgm: true, only_missing: true }),
+    });
+    if (res.message) {
+      showToast(res.message);
+    } else {
+      const failTxt = res.failed?.length ? `（${res.failed.length} 条下载失败，可稍后重试）` : "";
+      showToast(`✓ 已导入 ${res.installed_sfx} 条真实 CC0 音效 + ${res.installed_bgm} 首真实 MP3 BGM，永久本地复用！${failTxt}`);
+    }
+    await loadAudioLibrary();
+    await loadProjects();
+  } catch (e) {
+    showToast(`导入精选包失败：${e.message}`);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = "🎁 一键导入 CC0 精选包（40+真音效 & 6首BGM）";
+  }
+});
 
 function renderSfxList(keyword) {
   const kw = (keyword || "").trim().toLowerCase();
@@ -1347,10 +1768,11 @@ function renderSfxList(keyword) {
     elevenlabs: "AI真音效(EL)",
     fal_mmaudio: "AI真音效(MM)",
     local_webhook: "AI真音效(本地)",
+    free_sfx_cc0: "CC0开源库",
     custom: "已上传·免API",
   };
   if (!list.length) {
-    $("sfxGrid").innerHTML = `<div class="empty-box" style="grid-column:1/-1;">${onlyReal ? "还没有上传真实音效，点右上角「📁 批量上传常用音效」即可一次导入" : "没有匹配的音效"}</div>`;
+    $("sfxGrid").innerHTML = `<div class="empty-box" style="grid-column:1/-1;">${onlyReal ? "还没有真实音效，可点上方「🎁 一键导入 CC0 精选包」或「📁 批量上传常用音效」" : "没有匹配的音效"}</div>`;
     return;
   }
   $("sfxGrid").innerHTML = list
@@ -1364,6 +1786,7 @@ function renderSfxList(keyword) {
         <div class="audio-tile-sub">${s.tag} · ${s.role === "ambient" ? "环境铺底" : "动作踩点"}${s.is_user_defined ? " · 自定义" : ""}</div>
         <div class="audio-tile-btns" style="flex-wrap:wrap;">
           <button class="btn btn-ghost btn-sm" onclick="playSound('${s.url}')">试听</button>
+          <button class="btn btn-ghost btn-sm" onclick="openFreeSfxPicker({kind:'sfx', targetTag:'${escapeAttr(s.tag)}', targetName:'${escapeAttr(s.name)}', role:'${escapeAttr(s.role || "spot")}', initialQuery:'${escapeAttr(s.tag)}'})">🔍 CC0库</button>
           <label class="btn btn-ghost btn-sm" style="cursor:pointer;">
             ${s.is_custom ? "替换" : "上传真实音效"}
             <input type="file" accept="audio/*" style="display:none;" onchange="uploadAudio('sfx','${s.tag}',this)" />
@@ -1511,8 +1934,14 @@ function applySettingsUI(s) {
   $("setSeedanceModel").value = s.seedance_model || "doubao-seedance-2-5-flash";
   $("setSeedanceRes").value = s.seedance_resolution || "720p";
   $("setSeedanceAudio").checked = Boolean(s.seedance_generate_audio);
+  if ($("setDashscopeBaseUrl")) $("setDashscopeBaseUrl").value = s.dashscope_base_url || "https://dashscope.aliyuncs.com";
   $("setDashscopeT2i").value = s.dashscope_t2i_model || "wanx2.1-t2i-turbo";
   $("setDashscopeI2v").value = s.dashscope_i2v_model || "wan2.6-i2v-flash";
+  if ($("setDashscopeRes")) $("setDashscopeRes").value = s.dashscope_resolution || "720P";
+  if ($("setDashscopeAudio")) $("setDashscopeAudio").checked = Boolean(s.dashscope_audio);
+  if ($("setHappywanModel")) $("setHappywanModel").value = s.happywan_model || "happywan";
+  if ($("setHappywanRes")) $("setHappywanRes").value = s.happywan_resolution || "480P";
+  if ($("batchPacingMode") && s.default_pacing_mode) $("batchPacingMode").value = s.default_pacing_mode;
   $("setWebhookUrl").value = s.custom_webhook_url || "";
   $("setSfxProvider").value = s.sfx_provider || "custom_only";
   $("setSfxApiBaseUrl").value = s.sfx_api_base_url || "";
@@ -1523,6 +1952,8 @@ function applySettingsUI(s) {
   $("setVoiceVol").value = s.voice_volume;
   $("setSfxVol").value = s.sfx_volume;
   $("setBgmVol").value = s.bgm_volume;
+  if ($("setBlackFadeTransition")) $("setBlackFadeTransition").checked = s.black_fade_transition !== false;
+  if ($("setUpscaleLowRes")) $("setUpscaleLowRes").checked = s.upscale_low_res !== false;
   $("setBurnSubs").checked = Boolean(s.burn_subtitles);
   $("setExportJianying").checked = Boolean(s.auto_export_jianying);
 
@@ -1570,7 +2001,8 @@ function applySettingsUI(s) {
   };
   const vidNames = {
     volc_seedance: "Seedance转视频",
-    dashscope_wanx: "万相转视频",
+    dashscope_wanx: "万相2.6转视频",
+    dashscope_happywan: "HappyWan直出",
     kling_api: "可灵转视频",
     custom_webhook: "ComfyUI",
     manual_only: "手动视频",
@@ -1624,8 +2056,14 @@ async function saveSettings(clearKeys = []) {
         seedance_generate_audio: $("setSeedanceAudio").checked,
         seedance_api_key: newSeedanceKey,
         dashscope_api_key: $("setDashscopeKey").value.trim(),
+        dashscope_base_url: $("setDashscopeBaseUrl")?.value.trim() || "https://dashscope.aliyuncs.com",
         dashscope_t2i_model: $("setDashscopeT2i").value.trim(),
         dashscope_i2v_model: $("setDashscopeI2v").value.trim(),
+        dashscope_resolution: $("setDashscopeRes")?.value || "720P",
+        dashscope_audio: Boolean($("setDashscopeAudio")?.checked),
+        happywan_model: $("setHappywanModel")?.value.trim() || "happywan",
+        happywan_resolution: $("setHappywanRes")?.value || "480P",
+        default_pacing_mode: $("batchPacingMode")?.value || "benchmark_10_15s",
         kling_access_key: $("setKlingAk").value.trim(),
         kling_secret_key: $("setKlingSk").value.trim(),
         siliconflow_api_key: $("setSiliconKey").value.trim(),
@@ -1640,6 +2078,8 @@ async function saveSettings(clearKeys = []) {
         voice_volume: parseFloat($("setVoiceVol").value) || 1.25,
         sfx_volume: parseFloat($("setSfxVol").value) || 0.85,
         bgm_volume: parseFloat($("setBgmVol").value) || 0.22,
+        black_fade_transition: $("setBlackFadeTransition") ? $("setBlackFadeTransition").checked : true,
+        upscale_low_res: $("setUpscaleLowRes") ? $("setUpscaleLowRes").checked : true,
         burn_subtitles: $("setBurnSubs").checked,
         auto_export_jianying: $("setExportJianying").checked,
       },

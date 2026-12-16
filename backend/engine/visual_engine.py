@@ -410,10 +410,11 @@ async def _seedance_i2v_from_local_image(
     model: str,
     resolution: str = "720p",
     generate_audio: bool = False,
+    use_character_refs: bool = True,
 ) -> Optional[Path]:
     """
-    Submit confirmed local first-frame image (base64 Data URI) to Volcengine Ark /
-    compatible Seedance Video Generation API (POST /contents/generations/tasks).
+    Submit confirmed local first-frame image (+ optional character reference portraits)
+    to Volcengine Ark / compatible Seedance 2.5 Video Generation API (supports 4-30s!).
     """
     headers = {
         "Authorization": f"Bearer {api_key}",
@@ -423,8 +424,14 @@ async def _seedance_i2v_from_local_image(
     media_dir.mkdir(parents=True, exist_ok=True)
     vid_out = media_dir / f"shot_{shot.shot_id:02d}_seedance.mp4"
 
+    prompt_txt = (shot.video_prompt_zh or shot.visual_action).strip()
+    ref_chars = resolve_shot_character_refs(shot) if use_character_refs else []
+    if ref_chars:
+        ref_note = "；".join(f"参考图{i}为【{c.name}】" for i, (c, _) in enumerate(ref_chars[:2], start=1))
+        prompt_txt = f"【角色外貌锁定：{ref_note}，忽略参考图纯白底背景】\n{prompt_txt}"
+
     content: List[Dict[str, Any]] = [
-        {"type": "text", "text": shot.video_prompt_zh or shot.visual_action}
+        {"type": "text", "text": prompt_txt}
     ]
     if image_path and image_path.exists():
         content.append({
@@ -432,11 +439,19 @@ async def _seedance_i2v_from_local_image(
             "image_url": {"url": _image_to_data_uri(image_path)},
             "role": "first_frame",
         })
+    for _, ref_p in ref_chars[:2]:
+        content.append({
+            "type": "image_url",
+            "image_url": {"url": _ref_image_to_data_uri(ref_p)},
+            "role": "reference_image",
+        })
 
-    dur = max(4, min(10, int(round(shot.duration_sec))))
+    model_id = (model or "doubao-seedance-2-5-flash").strip()
+    max_dur = 30 if ("2-5" in model_id or "2.5" in model_id or "flash" in model_id.lower()) else 15
+    dur = max(4, min(max_dur, int(round(shot.duration_sec))))
     endpoint = f"{base_url.rstrip('/')}/contents/generations/tasks"
     payload = {
-        "model": model or "doubao-seedance-2-5-flash",
+        "model": model_id,
         "content": content,
         "ratio": "9:16",
         "resolution": resolution or "720p",
@@ -444,8 +459,12 @@ async def _seedance_i2v_from_local_image(
         "generate_audio": bool(generate_audio),
     }
 
-    async with httpx.AsyncClient(timeout=90.0) as client:
+    async with httpx.AsyncClient(timeout=120.0) as client:
         r = await client.post(endpoint, headers=headers, json=payload)
+        if r.status_code == 400 and len(content) > 2:
+            # Graceful fallback if relay/model does not accept combined first_frame + reference_image
+            payload["content"] = [c for c in content if c.get("role") != "reference_image"]
+            r = await client.post(endpoint, headers=headers, json=payload)
         if r.status_code >= 400:
             raise RuntimeError(f"Seedance API HTTP {r.status_code}: {r.text[:260]}")
         data = r.json()
@@ -453,7 +472,7 @@ async def _seedance_i2v_from_local_image(
         if not task_id:
             raise RuntimeError(f"Seedance 未返回 task id: {r.text[:240]}")
 
-        for _ in range(90):
+        for _ in range(120):
             await asyncio.sleep(4.0)
             poll = await client.get(f"{endpoint}/{task_id}", headers=headers)
             if poll.status_code >= 400:
@@ -476,14 +495,31 @@ async def _seedance_i2v_from_local_image(
     return None
 
 
+def _map_wan26_duration(sec: float) -> int:
+    """Map shot duration to official Wan 2.6 supported durations: 5 / 10 / 15 seconds."""
+    if sec <= 7.5:
+        return 5
+    if sec <= 12.5:
+        return 10
+    return 15
+
+
 async def _dashscope_i2v_from_local_image(
     shot: Shot,
-    image_path: Path,
+    image_path: Optional[Path],
     project_dir: Path,
     api_key: str,
     i2v_model: str,
+    base_url: str = "https://dashscope.aliyuncs.com",
+    resolution: str = "720P",
+    audio: bool = False,
+    use_character_refs: bool = True,
 ) -> Optional[Path]:
-    """Submit a confirmed local keyframe image (base64 data URI) to DashScope Wanx I2V."""
+    """
+    Submit confirmed local keyframe (or character reference portraits for wan2.6-r2v-flash)
+    to DashScope Wan 2.6 Video Synthesis API with dynamic 5/10/15s duration & multi-shot support.
+    """
+    root = (base_url or "https://dashscope.aliyuncs.com").rstrip("/")
     headers = {
         "Authorization": f"Bearer {api_key}",
         "Content-Type": "application/json",
@@ -493,34 +529,56 @@ async def _dashscope_i2v_from_local_image(
     media_dir.mkdir(parents=True, exist_ok=True)
     vid_out = media_dir / f"shot_{shot.shot_id:02d}_i2v.mp4"
 
-    ext = image_path.suffix.lower().lstrip(".")
-    mime = "jpeg" if ext in ("jpg", "jpeg") else ("webp" if ext == "webp" else "png")
-    b64 = base64.b64encode(image_path.read_bytes()).decode("ascii")
-    img_data_uri = f"data:image/{mime};base64,{b64}"
+    model_name = (i2v_model or "wan2.6-i2v-flash").strip()
+    is_r2v = "r2v" in model_name.lower()
+    dur = _map_wan26_duration(float(shot.duration_sec))
+    res_upper = (resolution or "720P").upper()
+    if res_upper not in ("480P", "720P", "1080P"):
+        res_upper = "720P"
 
-    async with httpx.AsyncClient(timeout=90.0) as client:
+    inp: Dict[str, Any] = {"prompt": shot.video_prompt_zh or shot.visual_action}
+    if is_r2v:
+        # Reference-to-Video: pass pure white-bg character library portraits directly (no per-shot keyframe needed!)
+        ref_chars = resolve_shot_character_refs(shot) if use_character_refs else []
+        ref_urls = [_ref_image_to_data_uri(p) for _, p in ref_chars[:4]]
+        if not ref_urls and image_path and image_path.exists():
+            ref_urls = [_ref_image_to_data_uri(image_path)]
+        if ref_chars:
+            anchor = "；".join(f"参考图{i}是【{c.name}】" for i, (c, _) in enumerate(ref_chars[:4], start=1))
+            inp["prompt"] = f"【角色参考：{anchor}，请忽略白底背景在真实农村场景中演绎】\n{inp['prompt']}"
+        if ref_urls:
+            inp["reference_images"] = ref_urls
+    elif image_path and image_path.exists():
+        inp["img_url"] = _image_to_data_uri(image_path)
+
+    params: Dict[str, Any] = {
+        "resolution": res_upper,
+        "duration": dur,
+        "prompt_extend": True,
+        "audio": bool(audio),
+        "watermark": False,
+    }
+    if dur >= 10:
+        params["shot_type"] = "multi"
+    if is_r2v:
+        params["aspect_ratio"] = "9:16"
+
+    async with httpx.AsyncClient(timeout=120.0) as client:
         r = await client.post(
-            "https://dashscope.aliyuncs.com/api/v1/services/aigc/video-generation/video-synthesis",
+            f"{root}/api/v1/services/aigc/video-generation/video-synthesis",
             headers=headers,
-            json={
-                "model": i2v_model or "wan2.6-i2v-flash",
-                "input": {
-                    "img_url": img_data_uri,
-                    "prompt": shot.video_prompt_zh,
-                },
-                "parameters": {"resolution": "720P", "prompt_extend": True, "audio": False},
-            },
+            json={"model": model_name, "input": inp, "parameters": params},
         )
         if r.status_code >= 400:
-            raise RuntimeError(f"DashScope I2V HTTP {r.status_code}: {r.text[:240]}")
+            raise RuntimeError(f"DashScope Wanx HTTP {r.status_code}: {r.text[:260]}")
         v_task = r.json().get("output", {}).get("task_id")
         if not v_task:
-            raise RuntimeError(f"DashScope I2V 无 task_id: {r.text[:200]}")
+            raise RuntimeError(f"DashScope Wanx 无 task_id: {r.text[:200]}")
 
-        for _ in range(90):
+        for _ in range(120):
             await asyncio.sleep(4.0)
             vp = await client.get(
-                f"https://dashscope.aliyuncs.com/api/v1/tasks/{v_task}",
+                f"{root}/api/v1/tasks/{v_task}",
                 headers={"Authorization": f"Bearer {api_key}"},
             )
             vout = vp.json().get("output", {})
@@ -529,7 +587,99 @@ async def _dashscope_i2v_from_local_image(
                 vid_out.write_bytes((await client.get(vout["video_url"])).content)
                 return vid_out
             if vst in ("FAILED", "CANCELED"):
-                raise RuntimeError(f"DashScope I2V 失败: {vout}")
+                raise RuntimeError(f"DashScope Wanx 失败: {vout}")
+    return None
+
+
+async def _dashscope_happywan_video(
+    shot: Shot,
+    project_dir: Path,
+    api_key: str,
+    model: str = "happywan",
+    resolution: str = "480P",
+    base_url: str = "https://dashscope.aliyuncs.com",
+    use_character_refs: bool = True,
+) -> Optional[Path]:
+    """
+    Native Alibaba DashScope HappyWan / HappyWan-Prime adapter:
+    - Attaches character library pure-white-bg portraits ONLY (never reference videos, avoiding double input billing)
+    - Supports 480P (¥0.30/s + local free upscale) or 720P (¥0.60/s), 5-45s continuous native audio-video output
+    """
+    root = (base_url or "https://dashscope.aliyuncs.com").rstrip("/")
+    headers = {
+        "Authorization": f"Bearer {api_key}",
+        "Content-Type": "application/json",
+        "X-DashScope-Async": "enable",
+    }
+    media_dir = project_dir / "media"
+    media_dir.mkdir(parents=True, exist_ok=True)
+    vid_out = media_dir / f"shot_{shot.shot_id:02d}_happywan.mp4"
+
+    ref_chars = resolve_shot_character_refs(shot) if use_character_refs else []
+    refers: List[Dict[str, str]] = []
+    prompt_prefix = ""
+    if ref_chars:
+        labels = []
+        for idx, (char, img_p) in enumerate(ref_chars[:6], start=1):
+            refers.append({"url": _ref_image_to_data_uri(img_p), "type": "image"})
+            labels.append(f"Image {idx}（图{idx}）是【{char.name}】")
+        prompt_prefix = (
+            f"严格保持参考图角色外貌一致：{'；'.join(labels)}。"
+            f"参考图纯白底仅用于锁定外貌，正片必须全部在真实农村红砖院子实景中自然呈现，严禁出现纯白背景。\n"
+        )
+
+    res_upper = (resolution or "480P").upper()
+    if res_upper not in ("480P", "720P", "1080P"):
+        res_upper = "480P"
+    dur = max(5, min(45, int(round(shot.duration_sec))))
+
+    inp: Dict[str, Any] = {
+        "prompt": f"{prompt_prefix}{shot.video_prompt_zh or shot.visual_action}",
+    }
+    if refers:
+        inp["refers"] = refers
+
+    payload = {
+        "model": (model or "happywan").strip(),
+        "input": inp,
+        "parameters": {
+            "resolution": res_upper,
+            "ratio": "9:16",
+            "duration": dur,
+            "generate_audio": True,
+            "prompt_extend": True,
+            "watermark": False,
+        },
+    }
+
+    async with httpx.AsyncClient(timeout=180.0) as client:
+        r = await client.post(
+            f"{root}/api/v1/services/aigc/video-generation/video-synthesis",
+            headers=headers,
+            json=payload,
+        )
+        if r.status_code >= 400:
+            raise RuntimeError(f"DashScope HappyWan HTTP {r.status_code}: {r.text[:260]}")
+        v_task = r.json().get("output", {}).get("task_id")
+        if not v_task:
+            raise RuntimeError(f"DashScope HappyWan 无 task_id: {r.text[:200]}")
+
+        # HappyWan 45s clips may take up to ~8-10 minutes
+        for _ in range(180):
+            await asyncio.sleep(5.0)
+            vp = await client.get(
+                f"{root}/api/v1/tasks/{v_task}",
+                headers={"Authorization": f"Bearer {api_key}"},
+            )
+            if vp.status_code >= 400:
+                continue
+            vout = vp.json().get("output", {})
+            vst = vout.get("task_status")
+            if vst == "SUCCEEDED" and vout.get("video_url"):
+                vid_out.write_bytes((await client.get(vout["video_url"])).content)
+                return vid_out
+            if vst in ("FAILED", "CANCELED"):
+                raise RuntimeError(f"DashScope HappyWan 失败: {vout}")
     return None
 
 
@@ -864,32 +1014,37 @@ async def _generate_openai_relay_image(
                 [{"type": "image_generation"}],
                 [{"type": "image_generation", "size": "1024x1536", "quality": "medium"}],
             ]
+            backoff_delays = (3.0, 6.0)
             for attempt, spec in enumerate(tool_specs, start=1):
                 try:
                     status_code, err_msg, img_bytes = await _call_responses_stream(spec)
-                except (httpx.RemoteProtocolError, httpx.ReadError, httpx.TimeoutException) as net_exc:
+                except (httpx.RemoteProtocolError, httpx.ReadError, httpx.TimeoutException, httpx.ConnectError) as net_exc:
                     last_err = f"第{attempt}次流式传输中断：{net_exc}"
                     if attempt < len(tool_specs):
-                        await asyncio.sleep(1.5 * attempt)
+                        await asyncio.sleep(backoff_delays[min(attempt - 1, len(backoff_delays) - 1)])
                         continue
-                    raise RuntimeError(f"中转站 Responses 多次重试仍中断：{last_err}") from net_exc
+                    raise RuntimeError(f"中转站 Responses 重试2次仍中断：{last_err}") from net_exc
 
                 if img_bytes:
                     break
                 last_err = f"HTTP {status_code}: {err_msg}" if status_code >= 400 else err_msg
-                # Retry if node lacked image_generation tool, returned text-only, or 5xx/429/400 schema mismatch
-                if attempt < len(tool_specs):
-                    await asyncio.sleep(1.5 * attempt)
+                retryable_http = status_code in (429, 500, 502, 503, 504) or (status_code == 400 and attempt == 1)
+                if attempt < len(tool_specs) and (status_code == 200 or retryable_http):
+                    await asyncio.sleep(backoff_delays[min(attempt - 1, len(backoff_delays) - 1)])
+                    continue
+                if status_code >= 400 and not retryable_http:
+                    break
 
             if not img_bytes:
-                raise RuntimeError(f"中转站 Responses 重试{len(tool_specs)}次仍未返回图片：{last_err}")
+                raise RuntimeError(f"中转站 Responses 重试2次仍未返回图片：{last_err}")
             out_path.write_bytes(img_bytes)
             return out_path
 
         # Mode B: Standard OpenAI Images API (/images/edits when ref images exist, else /images/generations)
         if wire == "images_api":
             last_err = ""
-            for attempt in range(1, 3):
+            backoff_delays = (3.0, 6.0)
+            for attempt in range(1, 4):
                 try:
                     if ref_chars:
                         edit_headers = {k: v for k, v in headers.items() if k.lower() != "content-type"}
@@ -914,19 +1069,18 @@ async def _generate_openai_relay_image(
                                 "n": 1,
                             },
                         )
-                except (httpx.RemoteProtocolError, httpx.ReadError, httpx.TimeoutException) as net_exc:
+                except (httpx.RemoteProtocolError, httpx.ReadError, httpx.TimeoutException, httpx.ConnectError) as net_exc:
                     last_err = f"网络传输中断：{net_exc}"
-                    if attempt < 2:
-                        await asyncio.sleep(1.5)
+                    if attempt < 3:
+                        await asyncio.sleep(backoff_delays[attempt - 1])
                         continue
-                    raise RuntimeError(f"中转站 Images 重试后仍失败：{last_err}") from net_exc
+                    raise RuntimeError(f"中转站 Images 重试2次后仍失败：{last_err}") from net_exc
 
                 if r.status_code >= 400:
                     last_err = f"HTTP {r.status_code}: {r.text[:260]}"
-                    if r.status_code >= 500 or r.status_code == 429:
-                        if attempt < 2:
-                            await asyncio.sleep(1.5)
-                            continue
+                    if r.status_code in (429, 500, 502, 503, 504) and attempt < 3:
+                        await asyncio.sleep(backoff_delays[attempt - 1])
+                        continue
                     raise RuntimeError(f"中转站 Images {last_err}")
 
                 img_bytes = await _extract_image_bytes_from_response(r.json(), client)
@@ -934,31 +1088,48 @@ async def _generate_openai_relay_image(
                     out_path.write_bytes(img_bytes)
                     return out_path
                 last_err = f"未返回图片：{r.text[:260]}"
-                if attempt < 2:
-                    await asyncio.sleep(1.5)
+                if attempt < 3:
+                    await asyncio.sleep(backoff_delays[attempt - 1])
             raise RuntimeError(f"中转站 Images {last_err}")
 
-        # Mode C: Chat Completions Multimodal Image Output
+        # Mode C: Chat Completions Multimodal Image Output (with 429/5xx retry)
         content_parts: List[Dict[str, Any]] = []
         for idx, (char, img_p) in enumerate(ref_chars, start=1):
             content_parts.append({"type": "text", "text": f"角色参考图 {idx}：{char.name}"})
-            content_parts.append({"type": "image_url", "image_url": {"url": _image_to_data_uri(img_p)}})
+            content_parts.append({"type": "image_url", "image_url": {"url": _ref_image_to_data_uri(img_p)}})
         content_parts.append({"type": "text", "text": full_prompt})
-        r = await client.post(
-            f"{base_url}/chat/completions",
-            headers=headers,
-            json={
-                "model": settings.relay_model.strip() or "gpt-6.1-sol",
-                "messages": [{"role": "user", "content": content_parts}],
-            },
-        )
-        if r.status_code >= 400:
-            raise RuntimeError(f"中转站 Chat HTTP {r.status_code}: {r.text[:260]}")
-        img_bytes = await _extract_image_bytes_from_response(r.json(), client)
-        if not img_bytes:
-            raise RuntimeError(f"中转站 Chat 未返回图片：{r.text[:260]}")
-        out_path.write_bytes(img_bytes)
-        return out_path
+        last_err = ""
+        backoff_delays = (3.0, 6.0)
+        for attempt in range(1, 4):
+            try:
+                r = await client.post(
+                    f"{base_url}/chat/completions",
+                    headers=headers,
+                    json={
+                        "model": settings.relay_model.strip() or "gpt-6.1-sol",
+                        "messages": [{"role": "user", "content": content_parts}],
+                    },
+                )
+            except (httpx.RemoteProtocolError, httpx.ReadError, httpx.TimeoutException, httpx.ConnectError) as net_exc:
+                last_err = str(net_exc)
+                if attempt < 3:
+                    await asyncio.sleep(backoff_delays[attempt - 1])
+                    continue
+                raise RuntimeError(f"中转站 Chat 重试2次后仍中断：{last_err}") from net_exc
+            if r.status_code >= 400:
+                last_err = f"HTTP {r.status_code}: {r.text[:260]}"
+                if r.status_code in (429, 500, 502, 503, 504) and attempt < 3:
+                    await asyncio.sleep(backoff_delays[attempt - 1])
+                    continue
+                raise RuntimeError(f"中转站 Chat {last_err}")
+            img_bytes = await _extract_image_bytes_from_response(r.json(), client)
+            if img_bytes:
+                out_path.write_bytes(img_bytes)
+                return out_path
+            last_err = f"未返回图片：{r.text[:260]}"
+            if attempt < 3:
+                await asyncio.sleep(backoff_delays[attempt - 1])
+        raise RuntimeError(f"中转站 Chat {last_err}")
 
 
 async def list_relay_models() -> List[str]:
@@ -1092,11 +1263,21 @@ async def generate_shot_image_only(
         shot.image_path = str(card_path)
         shot.status = "ready"
     except Exception as exc:
-        card_path = media_dir / f"shot_{shot.shot_id:02d}_card.jpg"
-        await asyncio.to_thread(render_storyboard_card, shot, project, card_path)
-        shot.image_path = str(card_path)
-        shot.error_message = f"生图回退为分镜卡：{exc}"
-        shot.status = "ready"
+        # Module 5 safety: NEVER overwrite an existing real keyframe (_keyframe / _custom) with a fallback text card!
+        existing_real = (
+            shot.image_path
+            and Path(shot.image_path).exists()
+            and ("_keyframe" in Path(shot.image_path).name or "_custom" in Path(shot.image_path).name)
+        )
+        if existing_real:
+            shot.error_message = f"重画失败（已保留原首帧真图）：{exc}"
+            shot.status = "ready"
+        else:
+            card_path = media_dir / f"shot_{shot.shot_id:02d}_card.jpg"
+            await asyncio.to_thread(render_storyboard_card, shot, project, card_path)
+            shot.image_path = str(card_path)
+            shot.error_message = f"生图回退为分镜卡：{exc}"
+            shot.status = "failed"
 
 
 async def generate_shot_video_from_image(
@@ -1106,15 +1287,16 @@ async def generate_shot_video_from_image(
     force_regenerate: bool = False,
 ) -> None:
     """
-    Stage 2 (I2V): Convert a confirmed keyframe image into a 5s AI video clip using settings.video_provider.
-    Respects low_cost_hybrid_mode and preserves existing custom uploaded videos.
+    Stage 2 (I2V / R2V / HappyWan): Convert a confirmed keyframe (or character portraits)
+    into a 5-45s AI video clip using settings.video_provider.
+    Respects low_cost_hybrid_mode unless force_regenerate=True (single-shot regen).
     """
     settings = load_settings()
     if not force_regenerate and shot.video_path and Path(shot.video_path).exists():
         shot.status = "ready"
         return
 
-    if settings.low_cost_hybrid_mode and not shot.use_ai_video:
+    if not force_regenerate and settings.low_cost_hybrid_mode and not shot.use_ai_video:
         shot.status = "ready"
         return
 
@@ -1132,6 +1314,22 @@ async def generate_shot_video_from_image(
                 settings.seedance_model.strip(),
                 settings.seedance_resolution,
                 settings.seedance_generate_audio,
+                settings.use_character_refs,
+            )
+            if vid_p:
+                shot.video_path = str(vid_p)
+            shot.status = "ready"
+            return
+
+        if provider == "dashscope_happywan" and settings.dashscope_api_key.strip():
+            vid_p = await _dashscope_happywan_video(
+                shot,
+                project_dir,
+                settings.dashscope_api_key.strip(),
+                model=settings.happywan_model,
+                resolution=settings.happywan_resolution,
+                base_url=settings.dashscope_base_url,
+                use_character_refs=settings.use_character_refs,
             )
             if vid_p:
                 shot.video_path = str(vid_p)
@@ -1139,9 +1337,18 @@ async def generate_shot_video_from_image(
             return
 
         if provider == "dashscope_wanx" and settings.dashscope_api_key.strip():
-            if img_path:
+            is_r2v = "r2v" in (settings.dashscope_i2v_model or "").lower()
+            if img_path or is_r2v:
                 vid_p = await _dashscope_i2v_from_local_image(
-                    shot, img_path, project_dir, settings.dashscope_api_key.strip(), settings.dashscope_i2v_model
+                    shot,
+                    img_path,
+                    project_dir,
+                    settings.dashscope_api_key.strip(),
+                    settings.dashscope_i2v_model,
+                    base_url=settings.dashscope_base_url,
+                    resolution=settings.dashscope_resolution,
+                    audio=settings.dashscope_audio,
+                    use_character_refs=settings.use_character_refs,
                 )
             else:
                 _, vid_p = await _generate_dashscope_visual(
@@ -1190,11 +1397,11 @@ async def generate_shot_video_from_image(
             shot.status = "ready"
             return
 
-        shot.error_message = "当前视频引擎为「仅手动导入」，请批量导入视频或在接口配置选择通义万相/可灵"
-        shot.status = "ready"
+        shot.error_message = "当前视频引擎未配置有效 Key（或为仅手动导入），请在接口配置填写 Key 或手动上传视频"
+        shot.status = "failed"
     except Exception as exc:
-        shot.error_message = f"图生视频失败（已保留首帧图）：{exc}"
-        shot.status = "ready"
+        shot.error_message = f"图生视频失败（已保留原有素材）：{exc}"
+        shot.status = "failed"
 
 
 async def generate_shot_visual(

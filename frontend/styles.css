@@ -301,6 +301,56 @@ body {
   border-color: rgba(249, 115, 22, 0.35);
 }
 
+/* Open-Source CC0 Free-SFX Explorer (7,863 Sounds) */
+.free-sfx-bar {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+  align-items: center;
+  margin-top: 10px;
+}
+.free-sfx-bar input[type="text"] {
+  flex: 1;
+  min-width: 220px;
+}
+.free-sfx-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(260px, 1fr));
+  gap: 8px;
+}
+.free-sfx-item {
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 9px 11px;
+  background: var(--bg);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.free-sfx-top {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 6px;
+}
+.free-sfx-name {
+  font-size: 12.5px;
+  font-weight: 700;
+  color: var(--text);
+  word-break: break-word;
+}
+.free-sfx-meta {
+  font-size: 11px;
+  color: var(--muted);
+}
+.free-sfx-pager {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 12px;
+  margin-top: 10px;
+}
+
 .step-badge {
   width: 22px;
   height: 22px;
@@ -377,6 +427,31 @@ body {
   background: #fff;
 }
 
+.idea-punchline-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding-left: 27px;
+  margin-bottom: 8px;
+}
+.idea-punchline-row label {
+  flex-shrink: 0;
+  font-size: 11px;
+  font-weight: 700;
+  color: #c2410c;
+  background: #fff7ed;
+  border: 1px solid #fed7aa;
+  border-radius: 6px;
+  padding: 3px 7px;
+}
+.idea-punchline-row input {
+  flex: 1;
+  padding: 5px 9px !important;
+  font-size: 12.5px !important;
+  background: #fffaf5 !important;
+  border-color: #fed7aa !important;
+  color: var(--text) !important;
+}
 .idea-beats {
   display: grid;
   grid-template-columns: repeat(3, 1fr);
@@ -390,13 +465,19 @@ body {
   margin-bottom: 2px;
   font-weight: 600;
 }
-.idea-beat-field input {
-  padding: 5px 8px !important;
+.idea-beat-field input,
+.idea-beat-field textarea {
+  width: 100%;
+  padding: 6px 8px !important;
   font-size: 12.5px !important;
+  line-height: 1.45;
   background: #fff;
+  resize: vertical;
+  min-height: 52px;
 }
 
 @media (max-width: 920px) {
+  .idea-punchline-row { flex-direction: column; align-items: stretch; padding-left: 0; }
   .idea-beats { grid-template-columns: 1fr; padding-left: 0; }
   .idea-top { flex-wrap: wrap; }
   .idea-dish-input { width: 100% !important; }

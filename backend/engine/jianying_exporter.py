@@ -40,18 +40,26 @@ def build_image_prompts_text(project: VideoProject) -> str:
 
 def build_video_prompts_text(project: VideoProject) -> str:
     """
-    Pure Stage-2 Image-to-Video (I2V) Motion Prompt Sheet:
-    Clean, concise action + expression + camera movement directives to pair with the generated first frames.
+    Pure Stage-2 Video Generation Prompt Sheet:
+    Adapts cleanly for benchmark 10-15s multi-shot segments, HappyWan 35-45s continuous scripts, or 5s clips.
     """
+    pm = getattr(project, "pacing_mode", "benchmark_10_15s")
+    mode_hint = (
+        "说明：在阿里百炼 / HappyWan 上传角色库纯白底定妆图作为参考图，粘贴下方 35-45 秒完整时间戳剧本即可直出（9:16 · 原生音画同步）。"
+        if pm == "happywan_45s"
+        else "说明：在即梦 / Seedance 2.5 / 通义万相 wan2.6 上传对应首帧图，选择 10-15 秒多镜头模式，粘贴下方时间戳剧本即可。"
+        if pm == "benchmark_10_15s"
+        else "说明：在即梦 / 千问万相 / 可灵上传对应编号的首帧图，粘贴下方纯动作指令即可（5秒 · 9:16）。"
+    )
     lines = [
-        f"=== 【第2步：批量图生视频（I2V）动态 Prompt】{project.title} ===",
-        "说明：在即梦 / 千问万相 / 可灵上传对应编号的首帧图，粘贴下方纯动作指令即可（5秒 · 9:16）。",
+        f"=== 【第2步：批量视频生成 Prompt】{project.title}（共 {len(project.shots)} 段 · 预计 {project.target_duration_sec}s） ===",
+        mode_hint,
         "",
         "--------------------------------------------------",
         "",
     ]
     for s in project.shots:
-        mode = "需转5秒视频" if s.use_ai_video else "可选跳过（仅用首帧图+运镜省钱）"
+        mode = f"需转 {int(round(s.duration_sec))}s 视频" if s.use_ai_video else "可选跳过（仅用首帧图+运镜省钱）"
         lines.append(f"【#{s.shot_id:02d} {s.title} · {s.duration_sec}s · {mode}】")
         lines.append(s.video_prompt_zh.strip())
         lines.append("")
@@ -196,8 +204,30 @@ def export_jianying_draft(project: VideoProject, project_dir: Path) -> Path:
                 "volume": 0.9,
             })
 
-        # Pop-up Douyin text track
-        if (shot.subtitle_text or "").strip() and shot.subtitle_style != "none":
+        # Pop-up Douyin text track (multi-cue aware for 10-45s segments)
+        cue_subs = [c for c in (shot.cues or []) if (c.subtitle_text or "").strip() and c.subtitle_style != "none"]
+        if cue_subs:
+            for c in sorted(cue_subs, key=lambda x: float(x.at_sec)):
+                t_id = _uid()
+                at_us = int(round(max(0.1, float(c.at_sec)) * 1_000_000))
+                text_materials.append({
+                    "id": t_id,
+                    "type": "text",
+                    "content": json.dumps({
+                        "text": c.subtitle_text.strip(),
+                        "styles": [{
+                            "fill": {"content": {"solid": {"color": [1.0, 0.9, 0.0] if c.subtitle_style == "pop_yellow" else [1.0, 0.2, 0.2]}}},
+                            "size": 13.0,
+                            "bold": True,
+                        }],
+                    }, ensure_ascii=False),
+                })
+                text_segments.append({
+                    "id": _uid(),
+                    "material_id": t_id,
+                    "target_timerange": {"start": cursor_us + at_us, "duration": min(2_200_000, max(500_000, dur_us - at_us))},
+                })
+        elif (shot.subtitle_text or "").strip() and shot.subtitle_style != "none":
             t_id = _uid()
             text_materials.append({
                 "id": t_id,

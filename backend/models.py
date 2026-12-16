@@ -48,11 +48,21 @@ class StyleProfile(BaseModel):
     internal_rules: Dict[str, object] = Field(default_factory=dict)
 
 
+class ShotCue(BaseModel):
+    """Timed intra-shot micro-event for 10-45s multi-shot segments (exact subtitle/SFX/dialogue cue)."""
+    at_sec: float = 0.5
+    dialogue: str = ""
+    speaker: str = "orange_cat"
+    subtitle_text: str = ""
+    subtitle_style: Literal["pop_yellow", "alert_red", "caption_white", "none"] = "pop_yellow"
+    sfx_tag: str = ""
+
+
 class Shot(BaseModel):
     shot_id: int
     act: int = Field(ge=1, le=5)
     act_name: str
-    duration_sec: float = 5.0
+    duration_sec: float = 12.0
     title: str
     visual_action: str
     characters: List[str] = Field(default_factory=list)
@@ -67,6 +77,7 @@ class Shot(BaseModel):
     subtitle_text: str = ""
     subtitle_style: Literal["pop_yellow", "alert_red", "caption_white", "none"] = "pop_yellow"
     sfx_tags: List[str] = Field(default_factory=list)
+    cues: List[ShotCue] = Field(default_factory=list)
     bgm_mood: Literal["chase", "comedy", "asmr_cook", "awkward", "dramatic_cry", "fashion_runway", "none"] = "comedy"
     viral_hook_note: str = ""
     # Cost optimization: whether this shot needs full AI video or can use cheap I2I + motion
@@ -90,9 +101,12 @@ class VideoProject(BaseModel):
     hook_style: str = ""
     ending_style: str = ""
     aspect_ratio: Literal["9:16", "16:9"] = "9:16"
-    target_duration_sec: float = 72.0
+    target_duration_sec: float = 84.0
+    pacing_mode: Literal["benchmark_10_15s", "happywan_45s", "short_5s"] = "benchmark_10_15s"
     production_mode: Literal["full_auto", "semi_auto"] = "semi_auto"
-    status: Literal["draft", "queued", "scripting", "voicing", "visualizing", "composing", "completed", "failed"] = "draft"
+    status: Literal[
+        "draft", "queued", "scripting", "voicing", "visualizing", "composing", "completed", "partial_failed", "failed"
+    ] = "draft"
     progress: int = 0
     current_step: str = "准备就绪"
     created_at: str = Field(default_factory=lambda: datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
@@ -115,6 +129,7 @@ class IdeaItem(BaseModel):
     idea_id: str = ""
     dish: str
     title: str = ""
+    punchline: str = ""
     hook: str = ""
     conflict: str = ""
     ending: str = ""
@@ -134,7 +149,8 @@ class BatchCreateRequest(BaseModel):
     style_id: str = "builtin_orange_cat_cooking"
     auto_run: bool = True
     production_mode: Literal["full_auto", "semi_auto"] = "semi_auto"
-    shot_count: int = Field(default=10, ge=6, le=20)
+    pacing_mode: Literal["benchmark_10_15s", "happywan_45s", "short_5s"] = "benchmark_10_15s"
+    shot_count: int = Field(default=7, ge=1, le=20)
     use_llm: bool = True
     ending_preference: Optional[str] = None
     include_cat_litter_scoop: bool = True
@@ -159,6 +175,7 @@ class AppSettings(BaseModel):
     video_provider: Literal[
         "volc_seedance",
         "dashscope_wanx",
+        "dashscope_happywan",
         "kling_api",
         "custom_webhook",
         "manual_only",
@@ -181,9 +198,10 @@ class AppSettings(BaseModel):
     relay_extra_headers_json: str = '{"x-openai-actor-authorization": "local-image-extension"}'
     use_character_refs: bool = True
 
-    # Low-cost hybrid toggle: only generate AI video for core conflict shots, rest use cheap keyframe + Ken Burns
-    low_cost_hybrid_mode: bool = True
+    # Low-cost hybrid toggle: default False so all shots generate AI video unless user explicitly opts in
+    low_cost_hybrid_mode: bool = False
     default_production_mode: Literal["full_auto", "semi_auto"] = "semi_auto"
+    default_pacing_mode: Literal["benchmark_10_15s", "happywan_45s", "short_5s"] = "benchmark_10_15s"
 
     # Volcengine Ark / Third-party Seedance I2V API
     seedance_base_url: str = "https://ark.cn-beijing.volces.com/api/v3"
@@ -192,9 +210,15 @@ class AppSettings(BaseModel):
     seedance_resolution: Literal["480p", "720p", "1080p"] = "720p"
     seedance_generate_audio: bool = False
 
+    # Alibaba Cloud DashScope (Wan 2.6 I2V/R2V + HappyWan 45s)
     dashscope_api_key: str = ""
+    dashscope_base_url: str = "https://dashscope.aliyuncs.com"
     dashscope_t2i_model: str = "wanx2.1-t2i-turbo"
     dashscope_i2v_model: str = "wan2.6-i2v-flash"
+    dashscope_resolution: Literal["480P", "720P", "1080P"] = "720P"
+    dashscope_audio: bool = False
+    happywan_model: str = "happywan"
+    happywan_resolution: Literal["480P", "720P", "1080P"] = "480P"
     kling_access_key: str = ""
     kling_secret_key: str = ""
     kling_base_url: str = "https://api.klingai.com"
@@ -234,6 +258,8 @@ class AppSettings(BaseModel):
     video_width: int = 1080
     video_height: int = 1920
     video_fps: int = 30
+    black_fade_transition: bool = True
+    upscale_low_res: bool = True
     burn_subtitles: bool = True
     auto_export_jianying: bool = True
     max_concurrent_jobs: int = 2

@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>MewFlows · 短剧批量创作台</title>
-  <link rel="stylesheet" href="/static/styles.css?v=3.0" />
+  <link rel="stylesheet" href="/static/styles.css?v=3.1" />
 </head>
 <body>
   <!-- Slim Clean Topbar -->
@@ -44,10 +44,10 @@
               <option value="5" selected>想 5 条创意</option>
               <option value="8">想 8 条创意</option>
             </select>
-            <select id="batchShotCount" class="select-sm" title="每条镜头数">
-              <option value="8">8 镜（约42s·省钱）</option>
-              <option value="10" selected>10 镜（约55s·推荐）</option>
-              <option value="12">12 镜（约65s·完整）</option>
+            <select id="batchPacingMode" class="select-sm" title="选择成片分镜节奏模式">
+              <option value="benchmark_10_15s" selected>对标长段：7段×10-15秒多镜头（推荐）</option>
+              <option value="happywan_45s">HappyWan直出：2段×35-45秒</option>
+              <option value="short_5s">经典切片：10镜×5秒</option>
             </select>
             <button type="button" class="btn btn-ghost btn-sm" id="toggleManualModeBtn">手动输入</button>
           </div>
@@ -171,7 +171,10 @@
               <span class="live-spinner" id="liveSpinner"></span>
               <strong id="liveStepText">处理中...</strong>
             </div>
-            <span class="live-pct" id="livePctText">0%</span>
+            <div style="display:flex; align-items:center; gap:8px;">
+              <button type="button" class="btn btn-primary btn-sm" id="retryFailedBtn" style="display:none;">🔄 仅重试失败镜头</button>
+              <span class="live-pct" id="livePctText">0%</span>
+            </div>
           </div>
           <div class="prog-wrap" style="height:7px;">
             <div class="prog-bar" id="liveProgBar" style="width:0%"></div>
@@ -303,7 +306,39 @@
         </div>
 
         <div class="panel-card" style="margin-bottom:18px;">
-          <div class="mini-head">情绪 BGM（支持上传自定义音频覆盖）</div>
+          <div class="mini-head" style="gap:10px; flex-wrap:wrap;">
+            <div>
+              <span>🌐 开源 CC0 音效库检索（<strong id="freeSfxTotalLabel">7,863</strong> 条 · 免费商用免署名）</span>
+              <div class="muted" style="font-size:12px; font-weight:400; margin-top:2px;">
+                来源：<a href="https://github.com/Robj1925/free-sfx-library" target="_blank" style="color:var(--accent); text-decoration:none;">Robj1925/free-sfx-library</a>（支持中英文搜，试听满意点「+ 入库复用」自动转 MP3 永久本地缓存）
+              </div>
+            </div>
+            <button class="btn btn-primary btn-sm" id="installCc0PackBtn" type="button">🎁 一键导入 CC0 精选包（40+真音效 & 6首BGM）</button>
+          </div>
+
+          <div class="free-sfx-bar">
+            <input type="text" id="freeSfxQuery" placeholder="中英文搜索 7,863 条 CC0 音效，如：耳光、猫叫、鞭炮、锅、whoosh、music-beds..." />
+            <select id="freeSfxSource" class="select-sm"><option value="">全部来源</option></select>
+            <select id="freeSfxCat" class="select-sm"><option value="">全部分类</option></select>
+            <select id="freeSfxMaxDur" class="select-sm">
+              <option value="0">不限时长</option>
+              <option value="2">≤ 2 秒（短踩点）</option>
+              <option value="5">≤ 5 秒</option>
+              <option value="15">≤ 15 秒</option>
+            </select>
+            <button class="btn btn-ghost btn-sm" id="freeSfxSearchBtn" type="button">搜索</button>
+          </div>
+          <div class="muted" id="freeSfxResultInfo" style="font-size:12px; margin:6px 0 8px;">正在加载 7,863 条开源 CC0 目录...</div>
+          <div class="free-sfx-grid" id="freeSfxResults"></div>
+          <div class="free-sfx-pager" id="freeSfxPager" style="display:none;">
+            <button class="btn btn-ghost btn-sm" id="freeSfxPrevBtn" type="button">上一页</button>
+            <span class="muted" id="freeSfxPageText" style="font-size:12px;"></span>
+            <button class="btn btn-ghost btn-sm" id="freeSfxNextBtn" type="button">下一页</button>
+          </div>
+        </div>
+
+        <div class="panel-card" style="margin-bottom:18px;">
+          <div class="mini-head">情绪 BGM（支持上传自定义音频或从上方 CC0 音效库 25 首 music-beds 选用）</div>
           <div class="audio-grid" id="bgmGrid"></div>
         </div>
 
@@ -450,7 +485,7 @@
             <h3>3. 图生视频引擎（审图满意后转动态）</h3>
             <label class="check-pill">
               <input type="checkbox" id="setLowCostHybrid" />
-              <span>开启低成本动静混合（非关键镜仅用首帧图+运镜，省30%+费用）</span>
+              <span>开启省钱动静混合（关闭则全镜头转视频；开启后未勾镜头走静态运镜）</span>
             </label>
           </div>
 
@@ -458,8 +493,9 @@
             <div class="field">
               <label>当前视频引擎</label>
               <select id="setVideoProvider">
-                <option value="volc_seedance">Seedance 图生视频 API（推荐最低价 · 支持 2.5 Flash）</option>
-                <option value="dashscope_wanx">阿里百炼 · 通义万相 I2V（无声版 ¥0.15/秒）</option>
+                <option value="volc_seedance">Seedance 图生视频 API（10-15s/30s · 支持 2.5 Flash）</option>
+                <option value="dashscope_wanx">阿里百炼 · 通义万相 wan2.6（10-15s 多镜头 · 无声 ¥0.15/s）</option>
+                <option value="dashscope_happywan">阿里百炼 · HappyWan（480P ¥0.30/s · 单次直出 45s+原声）</option>
                 <option value="kling_api">可灵 Kling I2V API</option>
                 <option value="custom_webhook">本地 ComfyUI / 自定义 Webhook</option>
                 <option value="manual_only">仅手动批量导入视频（零 API 费）</option>
@@ -516,7 +552,7 @@
 
           <div class="provider-group">
             <div class="provider-head">
-              <span>阿里百炼 DashScope（通义万相 I2V / T2I）</span>
+              <span>阿里百炼 DashScope（通义万相 2.6 I2V/R2V + HappyWan 45s）</span>
               <span class="saved-badge" id="badge-dashscope_api_key">未配置</span>
             </div>
             <div class="form-row-3">
@@ -528,13 +564,45 @@
                 </div>
               </div>
               <div class="field">
+                <label>百炼域名 Base URL</label>
+                <input type="text" id="setDashscopeBaseUrl" placeholder="https://dashscope.aliyuncs.com" />
+              </div>
+              <div class="field">
                 <label>万相生图模型</label>
                 <input type="text" id="setDashscopeT2i" placeholder="wanx2.1-t2i-turbo" />
               </div>
+            </div>
+            <div class="form-row-4" style="margin-top:8px;">
               <div class="field">
-                <label>万相图生视频模型（已默认无声省半价）</label>
-                <input type="text" id="setDashscopeI2v" placeholder="wan2.6-i2v-flash" />
+                <label>万相视频模型（I2V / R2V）</label>
+                <input type="text" id="setDashscopeI2v" placeholder="wan2.6-i2v-flash 或 wan2.6-r2v-flash" />
               </div>
+              <div class="field">
+                <label>万相分辨率</label>
+                <select id="setDashscopeRes">
+                  <option value="480P">480P</option>
+                  <option value="720P">720P（推荐）</option>
+                  <option value="1080P">1080P</option>
+                </select>
+              </div>
+              <div class="field">
+                <label>HappyWan 模型</label>
+                <input type="text" id="setHappywanModel" placeholder="happywan 或 happywan-prime" />
+              </div>
+              <div class="field">
+                <label>HappyWan 分辨率</label>
+                <select id="setHappywanRes">
+                  <option value="480P">480P（¥0.30/s + 本地免费超分）</option>
+                  <option value="720P">720P（¥0.60/s）</option>
+                  <option value="1080P">1080P（¥1.20/s）</option>
+                </select>
+              </div>
+            </div>
+            <div class="composer-opts" style="margin-top:8px;">
+              <label class="check-pill">
+                <input type="checkbox" id="setDashscopeAudio" />
+                <span>万相开启原生音效（默认关闭省 50% 费用）</span>
+              </label>
             </div>
           </div>
 
@@ -627,6 +695,14 @@
               <span>启用内置电子合成 BGM（默认关闭，仅混真实 MP3）</span>
             </label>
             <label class="check-pill">
+              <input type="checkbox" id="setBlackFadeTransition" checked />
+              <span>段间 0.12s 剪映黑场转场（消除跨段微漂移）</span>
+            </label>
+            <label class="check-pill">
+              <input type="checkbox" id="setUpscaleLowRes" checked />
+              <span>480P 视频自动本地 Lanczos 免费超分锐化</span>
+            </label>
+            <label class="check-pill">
               <input type="checkbox" id="setBurnSubs" />
               <span>自动烧录抖音花字字幕</span>
             </label>
@@ -667,6 +743,22 @@
     </div>
   </div>
 
-  <script src="/static/app.js?v=3.4"></script>
+  <!-- Free CC0 SFX Picker Modal (7,863 Sounds) -->
+  <div class="modal-mask" id="freeSfxModal" style="display:none;" onclick="if(event.target===this) closeFreeSfxModal()">
+    <div class="modal-card" style="width:min(820px, 94vw); max-height:86vh; overflow:hidden;">
+      <div class="modal-head">
+        <span id="freeSfxModalTitle">从 7,863 条开源 CC0 音效库选用</span>
+        <button class="btn btn-ghost btn-sm" type="button" onclick="closeFreeSfxModal()">关闭</button>
+      </div>
+      <div class="free-sfx-bar" style="margin-top:0;">
+        <input type="text" id="modalFreeSfxQuery" placeholder="输入中英文关键词检索，如：slap、cat、firework、whoosh、耳光、猫叫..." />
+        <button class="btn btn-primary btn-sm" id="modalFreeSfxSearchBtn" type="button">搜索</button>
+      </div>
+      <div class="muted" id="modalFreeSfxInfo" style="font-size:12px;"></div>
+      <div class="free-sfx-grid" id="modalFreeSfxList" style="overflow-y:auto; max-height:58vh; padding-right:4px;"></div>
+    </div>
+  </div>
+
+  <script src="/static/app.js?v=3.6"></script>
 </body>
 </html>

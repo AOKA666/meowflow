@@ -150,6 +150,7 @@ async def create_batch_projects(req: BatchCreateRequest) -> List[VideoProject]:
                 ending_preference=req.ending_preference,
                 style_id=req.style_id,
                 idea=idea,
+                pacing_mode=req.pacing_mode,
             )
         else:
             proj = generate_storyboard_builtin(
@@ -161,8 +162,10 @@ async def create_batch_projects(req: BatchCreateRequest) -> List[VideoProject]:
                 ending_preference=req.ending_preference,
                 style_id=req.style_id,
                 idea=idea,
+                pacing_mode=req.pacing_mode,
             )
         proj.production_mode = req.production_mode
+        proj.pacing_mode = req.pacing_mode
         if req.auto_run:
             proj.status = "queued"
             proj.current_step = (
@@ -241,6 +244,7 @@ async def run_stage_images(project_id: str, force: bool = False, chain_videos: b
     Stage 1 Batch (Image-First Gate / Semi-Auto Mode):
     Generates voiceover/SFX audio + ONLY first-frame images for every shot, saving
     live progress after EACH shot so the UI shows exact progress with zero video spend.
+    Wrapped in outer try/except so a project can NEVER remain stuck in 'visualizing'.
     """
     project = load_project(project_id)
     if not project:
@@ -251,72 +255,95 @@ async def run_stage_images(project_id: str, force: bool = False, chain_videos: b
     project.status = "visualizing"
     total = max(1, len(project.shots))
 
-    img_model_label = (
-        f"中转站 {settings.relay_model}"
-        if settings.image_provider == "openai_relay"
-        else f"通义万相 {settings.dashscope_t2i_model}"
-        if settings.image_provider == "dashscope_wanx"
-        else settings.image_provider
-    )
-    mode_tag = "全自动·阶段1首帧图" if chain_videos else ("半自动·首帧图与配音" if project.production_mode == "semi_auto" else "阶段1·审图模式")
-    _log(
-        project,
-        f"【{mode_tag}】开始使用 {img_model_label} 批量生成 {total} 张首帧图（参考角色库={settings.use_character_refs}，不调用视频API）...",
-        f"正在用 {img_model_label} 生成首帧图 0 / {total}",
-        6 if chain_videos else 8,
-    )
+    try:
+        img_model_label = (
+            f"中转站 {settings.relay_model}"
+            if settings.image_provider == "openai_relay"
+            else f"通义万相 {settings.dashscope_t2i_model}"
+            if settings.image_provider == "dashscope_wanx"
+            else settings.image_provider
+        )
+        mode_tag = "全自动·阶段1首帧图" if chain_videos else ("半自动·首帧图与配音" if project.production_mode == "semi_auto" else "阶段1·审图模式")
+        _log(
+            project,
+            f"【{mode_tag}】开始使用 {img_model_label} 批量生成 {total} 张首帧图（参考角色库={settings.use_character_refs}，不调用视频API）...",
+            f"正在用 {img_model_label} 生成首帧图 0 / {total}",
+            6 if chain_videos else 8,
+        )
 
-    # Ensure audio tracks exist too so user can preview voice while reviewing images
-    missing_audio = any(not s.mixed_audio_path or not Path(s.mixed_audio_path).exists() for s in project.shots)
-    if missing_audio:
-        _log(project, "同步生成配音与四层音效...", "正在生成配音与音效", 12 if chain_videos else 15)
-        await generate_project_audio(project, pdir)
+        # Ensure audio tracks exist too so user can preview voice while reviewing images
+        missing_audio = any(not s.mixed_audio_path or not Path(s.mixed_audio_path).exists() for s in project.shots)
+        if missing_audio:
+            _log(project, "同步生成配音与自然音效...", "正在生成配音与音效", 12 if chain_videos else 15)
+            await generate_project_audio(project, pdir)
 
-    completed = 0
-    sem = asyncio.Semaphore(2)
+        completed = 0
+        sem = asyncio.Semaphore(2)
 
-    async def _w(s):
-        nonlocal completed
-        async with sem:
-            s.status = "generating"
-            save_project(project)
-            await generate_shot_image_only(s, project, pdir, force_regenerate=force)
-            completed += 1
-            pct = (12 + int(completed / total * 33)) if chain_videos else (15 + int(completed / total * 80))
-            err_hint = f"（注意：{s.error_message}）" if s.error_message else ""
+        async def _w(s):
+            nonlocal completed
+            async with sem:
+                s.status = "generating"
+                save_project(project)
+                await generate_shot_image_only(s, project, pdir, force_regenerate=force)
+                completed += 1
+                pct = (12 + int(completed / total * 33)) if chain_videos else (15 + int(completed / total * 80))
+                err_hint = f"（注意：{s.error_message}）" if s.error_message else ""
+                _log(
+                    project,
+                    f"首帧图 #{s.shot_id:02d} 完成（{completed}/{total}）{err_hint}",
+                    f"正在用 {img_model_label} 生成首帧图 {completed} / {total}",
+                    pct,
+                )
+
+        await asyncio.gather(*[_w(s) for s in project.shots])
+        failed_shots = [s for s in project.shots if s.status == "failed" or bool(s.error_message)]
+        ok_cnt = total - len(failed_shots)
+
+        if chain_videos:
             _log(
                 project,
-                f"首帧图 #{s.shot_id:02d} 完成（{completed}/{total}）{err_hint}",
-                f"正在用 {img_model_label} 生成首帧图 {completed} / {total}",
-                pct,
+                f"阶段1首帧图结束（{ok_cnt}/{total} 成功），全自动模式继续进入阶段2（图生视频并合成）...",
+                f"首帧图已完成 ({ok_cnt}/{total}) · 即将转视频",
+                48,
             )
+            return project
 
-    await asyncio.gather(*[_w(s) for s in project.shots])
-    if chain_videos:
-        _log(
-            project,
-            f"✓ 全部 {total} 张首帧图已生成，全自动模式继续进入阶段2（图生视频并合成）...",
-            f"首帧图已完成 ({total}/{total}) · 即将转视频",
-            48,
-        )
+        if failed_shots:
+            project.status = "partial_failed"
+            project.error_message = f"{ok_cnt}/{total} 成功，{len(failed_shots)} 镜首帧生图失败可单独重试"
+            _log(
+                project,
+                f"⚠️ 首帧图部分完成：{ok_cnt}/{total} 成功，{len(failed_shots)} 镜失败，可点「仅重试失败镜头」或单镜重画。",
+                f"首帧图部分完成（{ok_cnt}/{total} 成功，{len(failed_shots)} 镜失败可重试）",
+                100,
+            )
+            return project
+
+        project.status = "draft"
+        if project.production_mode == "semi_auto":
+            _log(
+                project,
+                f"✓ 全部 {total} 张首帧图与配音已就绪（半自动模式）！请手动上传各镜分镜视频（支持「批量导入视频」或单镜上传），完成后点「合成 9:16 成片」。",
+                f"首帧图已完成 ({total}/{total}) · 等待手动上传分镜视频",
+                100,
+            )
+        else:
+            _log(
+                project,
+                f"✓ 全部 {total} 张首帧图已生成！请先检查每张图片，确认没问题后再点「确认转视频并合成」。",
+                f"首帧图已完成 ({total}/{total}) · 等待审图确认",
+                100,
+            )
         return project
-
-    project.status = "draft"
-    if project.production_mode == "semi_auto":
-        _log(
-            project,
-            f"✓ 全部 {total} 张首帧图与配音已就绪（半自动模式）！请手动上传各镜分镜视频（支持「批量导入视频」或单镜上传），完成后点「合成 9:16 成片」。",
-            f"首帧图已完成 ({total}/{total}) · 等待手动上传分镜视频",
-            100,
-        )
-    else:
-        _log(
-            project,
-            f"✓ 全部 {total} 张首帧图已生成！请先检查每张图片，确认没问题后再点「确认转视频并合成」。",
-            f"首帧图已完成 ({total}/{total}) · 等待审图确认",
-            100,
-        )
-    return project
+    except Exception as exc:
+        project.status = "failed"
+        project.error_message = f"批量生首帧图异常中止：{exc}"
+        for s in project.shots:
+            if s.status == "generating":
+                s.status = "failed"
+        _log(project, f"批量生首帧图失败：{exc}", "首帧生成失败")
+        return project
 
 
 async def run_stage_videos(
@@ -327,8 +354,9 @@ async def run_stage_videos(
 ) -> VideoProject:
     """
     Stage 2 Batch (After User Confirms Images or Full-Auto Stage 2):
-    Converts confirmed first-frame images into 5s AI video clips (I2V), saving live
-    progress after each shot, and automatically composes the final 9:16 MP4.
+    Converts confirmed first-frame images (or character refs for HappyWan/R2V) into AI video clips,
+    saving live progress after each shot, and automatically composes the final 9:16 MP4.
+    Wrapped in outer try/except so a project can NEVER remain stuck in 'visualizing'.
     """
     project = load_project(project_id)
     if not project:
@@ -339,63 +367,166 @@ async def run_stage_videos(
     project.status = "visualizing"
     total = max(1, len(project.shots))
 
-    _log(
-        project,
-        f"【阶段2·图生视频】正在基于已确认首帧图批量转视频（引擎：{settings.video_provider}）...",
-        f"正在图生视频 0 / {total}",
-        start_pct,
-    )
-
-    completed = 0
-    sem = asyncio.Semaphore(2)
-    span = max(20, 82 - start_pct)
-
-    async def _w(s):
-        nonlocal completed
-        async with sem:
-            s.status = "generating"
-            save_project(project)
-            await generate_shot_video_from_image(s, project, pdir, force_regenerate=force)
-            completed += 1
-            pct = start_pct + int(completed / total * span)
-            _log(
-                project,
-                f"镜头 #{s.shot_id:02d} 视频处理完成（{completed}/{total}）",
-                f"正在图生视频 {completed} / {total}",
-                pct,
-            )
-
-    await asyncio.gather(*[_w(s) for s in project.shots])
-
-    # If Video-to-Audio Foley engine (MMAudio / Local Webhook) is active, generate synced Foley now!
-    if settings.sfx_provider in ("fal_mmaudio", "local_webhook"):
-        has_v2a = bool(settings.sfx_api_key.strip()) or (
-            settings.sfx_provider == "local_webhook" and bool(settings.sfx_api_base_url.strip())
+    try:
+        _log(
+            project,
+            f"【阶段2·图生视频】正在基于已确认首帧图批量转视频（引擎：{settings.video_provider}）...",
+            f"正在图生视频 0 / {total}",
+            start_pct,
         )
-        if has_v2a:
-            _log(project, "正在按真实视频画面生成同步自然 Foley 音效并重新混音...", "AI 画面对轨配音效", 84)
-            ok_cnt, warns = await generate_project_foley_and_remix(project, pdir, force_foley=False)
-            warn_txt = f"（部分回退：{len(warns)}镜）" if warns else ""
-            _log(project, f"画面对轨自然音效完成：{ok_cnt}/{total} 镜{warn_txt}", "音效混音就绪", 87)
 
-    if auto_compose:
-        project.status = "composing"
-        _log(project, "全部视频片段就绪，正在用 FFmpeg 合成 9:16 成片与剪映草稿...", "正在合成 9:16 成片", 88)
-        try:
-            await compose_final_video(project, pdir)
-            export_prompt_pack(project, pdir)
-            if settings.auto_export_jianying:
-                export_jianying_draft(project, pdir)
-            project.status = "completed"
-            _log(project, "✓ 全部视频生成并合成 9:16 成片完成！", "全部生产完成", 100)
-        except Exception as exc:
-            project.status = "failed"
-            project.error_message = str(exc)
-            _log(project, f"合成失败：{exc}", "合成失败")
-    else:
-        project.status = "draft"
-        _log(project, "视频素材已就绪，可点击「合成 9:16 成片」", "视频素材已就绪", 90)
-    return project
+        completed = 0
+        sem = asyncio.Semaphore(2)
+        span = max(20, 82 - start_pct)
+
+        async def _w(s):
+            nonlocal completed
+            async with sem:
+                s.status = "generating"
+                save_project(project)
+                await generate_shot_video_from_image(s, project, pdir, force_regenerate=force)
+                completed += 1
+                pct = start_pct + int(completed / total * span)
+                err_hint = f"（失败：{s.error_message}）" if s.error_message else ""
+                _log(
+                    project,
+                    f"镜头 #{s.shot_id:02d} 视频处理完成（{completed}/{total}）{err_hint}",
+                    f"正在图生视频 {completed} / {total}",
+                    pct,
+                )
+
+        await asyncio.gather(*[_w(s) for s in project.shots])
+        failed_shots = [s for s in project.shots if s.status == "failed" or bool(s.error_message)]
+        ok_cnt = total - len(failed_shots)
+
+        # If Video-to-Audio Foley engine (MMAudio / Local Webhook) is active, generate synced Foley now!
+        if settings.sfx_provider in ("fal_mmaudio", "local_webhook"):
+            has_v2a = bool(settings.sfx_api_key.strip()) or (
+                settings.sfx_provider == "local_webhook" and bool(settings.sfx_api_base_url.strip())
+            )
+            if has_v2a:
+                _log(project, "正在按真实视频画面生成同步自然 Foley 音效并重新混音...", "AI 画面对轨配音效", 84)
+                f_ok, warns = await generate_project_foley_and_remix(project, pdir, force_foley=False)
+                warn_txt = f"（部分回退：{len(warns)}镜）" if warns else ""
+                _log(project, f"画面对轨自然音效完成：{f_ok}/{total} 镜{warn_txt}", "音效混音就绪", 87)
+
+        if auto_compose:
+            project.status = "composing"
+            _log(project, "正在用 FFmpeg 合成 9:16 成片与剪映草稿...", "正在合成 9:16 成片", 88)
+            try:
+                await compose_final_video(project, pdir)
+                export_prompt_pack(project, pdir)
+                if settings.auto_export_jianying:
+                    export_jianying_draft(project, pdir)
+                if failed_shots:
+                    project.status = "partial_failed"
+                    project.error_message = f"{ok_cnt}/{total} 成功，{len(failed_shots)} 镜转视频失败可单独重试"
+                    _log(
+                        project,
+                        f"⚠️ 成片已合成，但有 {len(failed_shots)} 镜转视频失败（{ok_cnt}/{total} 成功），可点「仅重试失败镜头」或单镜「重转视频」。",
+                        f"部分完成（{ok_cnt}/{total} 成功，{len(failed_shots)} 镜失败可重试）",
+                        100,
+                    )
+                else:
+                    project.status = "completed"
+                    _log(project, "✓ 全部视频生成并合成 9:16 成片完成！", "全部生产完成", 100)
+            except Exception as exc:
+                project.status = "failed"
+                project.error_message = str(exc)
+                _log(project, f"合成失败：{exc}", "合成失败")
+        else:
+            if failed_shots:
+                project.status = "partial_failed"
+                project.error_message = f"{ok_cnt}/{total} 成功，{len(failed_shots)} 镜失败可单独重试"
+                _log(project, f"⚠️ 视频生成部分完成：{ok_cnt}/{total} 成功，{len(failed_shots)} 镜失败可重试", f"部分完成（{ok_cnt}/{total} 成功，{len(failed_shots)} 镜失败）", 90)
+            else:
+                project.status = "draft"
+                _log(project, "视频素材已就绪，可点击「合成 9:16 成片」", "视频素材已就绪", 90)
+        return project
+    except Exception as exc:
+        project.status = "failed"
+        project.error_message = f"批量图生视频异常中止：{exc}"
+        for s in project.shots:
+            if s.status == "generating":
+                s.status = "failed"
+        _log(project, f"批量图生视频失败：{exc}", "视频生成失败")
+        return project
+
+
+async def retry_failed_shots(project_id: str) -> VideoProject:
+    """Retry ONLY shots that failed image or video generation, without re-running already succeeded shots."""
+    project = load_project(project_id)
+    if not project:
+        raise ValueError("项目不存在")
+    pdir = project_dir_for(project_id)
+    failed = [s for s in project.shots if s.status == "failed" or bool(s.error_message)]
+    if not failed:
+        _log(project, "当前没有失败镜头，无需重试", project.current_step)
+        return project
+
+    project.status = "visualizing"
+    project.error_message = None
+    total = len(failed)
+    _log(project, f"开始仅重试 {total} 个失败镜头（不重复消耗已成功镜头）...", f"正在重试失败镜头 0 / {total}", 15)
+
+    try:
+        done = 0
+        sem = asyncio.Semaphore(2)
+
+        async def _retry_one(s):
+            nonlocal done
+            async with sem:
+                err_txt = s.error_message or ""
+                is_vid_fail = ("视频" in err_txt) or (
+                    s.image_path
+                    and Path(s.image_path).exists()
+                    and ("_keyframe" in Path(s.image_path).name or "_custom" in Path(s.image_path).name)
+                    and not s.video_path
+                    and project.production_mode == "full_auto"
+                )
+                s.status = "generating"
+                save_project(project)
+                if is_vid_fail:
+                    await generate_shot_video_from_image(s, project, pdir, force_regenerate=True)
+                else:
+                    await generate_shot_image_only(s, project, pdir, force_regenerate=True)
+                done += 1
+                _log(
+                    project,
+                    f"失败镜头 #{s.shot_id:02d} 重试完成（{done}/{total}）",
+                    f"正在重试失败镜头 {done} / {total}",
+                    15 + int(done / total * 80),
+                )
+
+        await asyncio.gather(*[_retry_one(s) for s in failed])
+        still_failed = [s for s in project.shots if s.status == "failed" or bool(s.error_message)]
+        if still_failed:
+            ok_cnt = len(project.shots) - len(still_failed)
+            project.status = "partial_failed"
+            project.error_message = f"{ok_cnt}/{len(project.shots)} 成功，仍有 {len(still_failed)} 镜失败"
+            _log(project, f"⚠️ 重试结束：仍有 {len(still_failed)} 镜失败，可修改提示词后单镜重试。", f"部分完成（{ok_cnt}/{len(project.shots)} 成功，{len(still_failed)} 镜失败）", 100)
+        else:
+            project.status = "draft"
+            _log(project, "✓ 全部失败镜头已重试成功！", f"全部 {len(project.shots)} 镜已就绪", 100)
+        return project
+    except Exception as exc:
+        project.status = "failed"
+        project.error_message = f"重试失败镜头异常：{exc}"
+        _log(project, f"重试异常：{exc}", "重试失败")
+        return project
+
+
+def trigger_retry_failed_bg(project_id: str) -> None:
+    existing = _RUNNING_TASKS.get(project_id)
+    if existing and not existing.done():
+        return
+    proj = load_project(project_id)
+    if proj:
+        proj.status = "visualizing"
+        proj.progress = 5
+        proj.current_step = "正在启动失败镜头重试..."
+        save_project(proj)
+    _RUNNING_TASKS[project_id] = asyncio.create_task(retry_failed_shots(project_id))
 
 
 def trigger_stage_images_bg(project_id: str, force: bool = False) -> None:

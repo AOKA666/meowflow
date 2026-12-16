@@ -44,7 +44,7 @@ def ensure_builtin_style() -> StyleProfile:
             "scene_style_zh": SCENE_STYLE_ANCHOR_ZH,
             "scene_style_en": SCENE_STYLE_ANCHOR_EN,
             "formula": VIRAL_FORMULA_SUMMARY,
-            "pacing_note": "0-3s强冲突钩子，每8-12秒一个笑点或反转，中段插入18秒治愈烹饪ASMR，结尾神反转+猫台/撒娇彩蛋。",
+            "pacing_note": "0-3s强冲突钩子埋下伏笔，沿着单一清晰时间线推进厨房帮倒忙槽点，中段插入15-18秒治愈烹饪ASMR拉满食欲反差，结尾严密收回前文伏笔（杜绝无厘头强行反转）+猫台/真香彩蛋。",
         },
     )
     p.write_text(json.dumps(profile.model_dump(), ensure_ascii=False, indent=2), encoding="utf-8")

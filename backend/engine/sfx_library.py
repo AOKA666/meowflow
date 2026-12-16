@@ -601,6 +601,10 @@ def analyze_project_sfx_match(shots: List[Any]) -> Dict[str, Any]:
     for s in shots:
         sid = int(getattr(s, "shot_id", 0))
         tags = list(getattr(s, "sfx_tags", []) or [])
+        for cue in list(getattr(s, "cues", []) or []):
+            ct = (getattr(cue, "sfx_tag", "") or "").strip() if not isinstance(cue, dict) else str(cue.get("sfx_tag", "")).strip()
+            if ct:
+                tags.append(ct)
         per_shot: List[Dict[str, Any]] = []
         seen_in_shot = set()
 

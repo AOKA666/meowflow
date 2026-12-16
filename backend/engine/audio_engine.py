@@ -542,11 +542,27 @@ async def build_shot_audio(shot: Shot, project_dir: Path, auto_ai_sfx: bool = Tr
     audio_dir = project_dir / "audio"
     audio_dir.mkdir(parents=True, exist_ok=True)
 
-    voice_file: Optional[Path] = None
-    if shot.dialogue.strip():
+    mixed_out = audio_dir / f"shot_{shot.shot_id:02d}_mix.wav"
+    dur = max(2.0, float(shot.duration_sec))
+
+    # Synthesize timed cue voiceovers (for 10-45s multi-shot segments) OR fallback to shot.dialogue
+    timed_voices: List[Tuple[float, Path]] = []
+    cue_dialogues = [(max(0.05, min(dur - 0.5, float(c.at_sec))), c) for c in (shot.cues or []) if (c.dialogue or "").strip()]
+    if cue_dialogues:
+        for ci, (at_s, cue) in enumerate(cue_dialogues):
+            vt = audio_dir / f"shot_{shot.shot_id:02d}_cue{ci:02d}_voice.mp3"
+            vf = await synthesize_voice(cue.dialogue, cue.speaker or shot.speaker, vt)
+            if vf and vf.exists():
+                timed_voices.append((at_s, vf))
+        shot.voice_path = str(timed_voices[0][1]) if timed_voices else None
+    elif shot.dialogue.strip():
         voice_target = audio_dir / f"shot_{shot.shot_id:02d}_voice.mp3"
-        voice_file = await synthesize_voice(shot.dialogue, shot.speaker, voice_target)
-        shot.voice_path = str(voice_file) if voice_file else None
+        vf = await synthesize_voice(shot.dialogue, shot.speaker, voice_target)
+        if vf and vf.exists():
+            timed_voices.append((0.32, vf))
+            shot.voice_path = str(vf)
+        else:
+            shot.voice_path = None
     else:
         shot.voice_path = None
 
@@ -556,7 +572,6 @@ async def build_shot_audio(shot: Shot, project_dir: Path, auto_ai_sfx: bool = Tr
             settings.sfx_provider == "local_webhook" and bool(settings.sfx_api_base_url.strip())
         )
         if has_key_or_local:
-            # If video exists & provider supports frame-synced V2A, generate shot Foley directly!
             if shot.video_path and Path(shot.video_path).exists() and settings.sfx_provider in ("fal_mmaudio", "local_webhook"):
                 if not shot.foley_audio_path or not Path(shot.foley_audio_path).exists():
                     try:
@@ -564,17 +579,17 @@ async def build_shot_audio(shot: Shot, project_dir: Path, auto_ai_sfx: bool = Tr
                     except Exception:
                         pass
             else:
-                # Otherwise auto-generate & permanently cache missing tag SFX MP3s
-                for tag in (shot.sfx_tags or [])[:3]:
+                all_tags = list(dict.fromkeys(
+                    list(shot.sfx_tags or []) + [c.sfx_tag for c in (shot.cues or []) if c.sfx_tag]
+                ))[:5]
+                for tag in all_tags:
                     if resolve_sfx_path(tag, allow_builtin_synth=False) is None:
                         try:
                             await generate_sfx_asset(tag, force=False)
                         except Exception:
                             continue
 
-    mixed_out = audio_dir / f"shot_{shot.shot_id:02d}_mix.wav"
-    dur = max(2.0, float(shot.duration_sec))
-    has_voice = bool(voice_file and voice_file.exists())
+    has_voice = len(timed_voices) > 0
 
     inputs: List[str] = [
         "-f", "lavfi", "-t", f"{dur:.2f}", "-i", "anullsrc=r=48000:cl=stereo"
@@ -612,25 +627,45 @@ async def build_shot_audio(shot: Shot, project_dir: Path, auto_ai_sfx: bool = Tr
         mix_labels.append("[foley]")
         in_idx += 1
     elif settings.sfx_provider != "none":
-        # Layer 2b: Individual SFX tags (ONLY real SFX unless provider == 'builtin_synth')
+        # Layer 2b: Timed Cue SFX (precise at_sec) + fallback shot-level SFX tags
         allow_synth = settings.sfx_provider == "builtin_synth"
-        resolved_tags: List[Tuple[str, Path]] = []
-        for tag in (shot.sfx_tags or [])[:3]:
-            p = resolve_sfx_path(tag, allow_builtin_synth=allow_synth)
-            if p is not None:
-                resolved_tags.append((tag, p))
+        scheduled_sfx: List[Tuple[float, str, Path]] = []
+        used_cue_tags = set()
 
+        for cue in (shot.cues or []):
+            ct = (cue.sfx_tag or "").strip()
+            if not ct:
+                continue
+            p = resolve_sfx_path(ct, allow_builtin_synth=allow_synth)
+            if p is not None:
+                delay_s = max(0.05, min(dur - 0.35, float(cue.at_sec)))
+                scheduled_sfx.append((delay_s, ct, p))
+                used_cue_tags.add(ct)
+
+        # Add remaining shot-level SFX tags not already placed by cues (e.g. ambient cooking bed)
         spot_idx = 0
-        for s_i, (tag, sfx_path) in enumerate(resolved_tags):
+        for tag in (shot.sfx_tags or [])[:4]:
+            if tag in used_cue_tags:
+                continue
+            p = resolve_sfx_path(tag, allow_builtin_synth=allow_synth)
+            if p is None:
+                continue
+            if is_ambient_sfx(tag):
+                delay_s = 0.06
+            else:
+                delay_s = min(max(0.15, dur - 0.6), 0.25 + spot_idx * (dur * 0.28))
+                spot_idx += 1
+            scheduled_sfx.append((delay_s, tag, p))
+
+        for s_i, (delay_sec, tag, sfx_path) in enumerate(scheduled_sfx[:8]):
             ambient = is_ambient_sfx(tag)
             clip_dur = probe_media_duration(sfx_path) or float(get_sfx_meta(tag).get("dur", 1.5))
             lbl = f"sfx{s_i}"
+            delay_ms = int(delay_sec * 1000)
 
             if ambient:
-                # Ambient cooking/background Foley: starts gently early, sits softly under voice
-                delay_ms = 60
                 vol = settings.sfx_volume * (0.36 if has_voice else 0.56)
-                eff_dur = min(clip_dur, max(0.8, dur - 0.12))
+                eff_dur = min(clip_dur, max(0.8, dur - delay_sec - 0.06))
                 fo_st = max(0.15, eff_dur - 0.35)
                 chain = (
                     f"[{in_idx}:a]aformat=sample_rates=48000:channel_layouts=stereo,"
@@ -640,10 +675,6 @@ async def build_shot_audio(shot: Shot, project_dir: Path, auto_ai_sfx: bool = Tr
                     f"volume={vol:.3f},adelay={delay_ms}|{delay_ms}[{lbl}]"
                 )
             else:
-                # Crisp action / comedy hit: staggered organically across the shot
-                delay_sec = min(max(0.15, dur - 0.6), 0.25 + spot_idx * (dur * 0.30))
-                spot_idx += 1
-                delay_ms = int(delay_sec * 1000)
                 vol = settings.sfx_volume * (0.68 if has_voice else 0.85)
                 eff_dur = min(clip_dur, max(0.35, dur - delay_sec))
                 fo_dur = min(0.16, eff_dur * 0.3)
@@ -660,16 +691,18 @@ async def build_shot_audio(shot: Shot, project_dir: Path, auto_ai_sfx: bool = Tr
             mix_labels.append(f"[{lbl}]")
             in_idx += 1
 
-    # Layer 3: Character Voiceover with natural vocal EQ & gentle compression
-    if has_voice and voice_file:
-        inputs.extend(["-i", str(voice_file)])
+    # Layer 3: Timed Character Voiceovers with natural vocal EQ & gentle compression
+    for vi, (at_s, vfile) in enumerate(timed_voices[:6]):
+        delay_ms = int(max(0.05, at_s) * 1000)
+        vlbl = f"vo{vi}"
+        inputs.extend(["-i", str(vfile)])
         filter_parts.append(
             f"[{in_idx}:a]aformat=sample_rates=48000:channel_layouts=stereo,"
             f"highpass=f=85,equalizer=f=3000:t=q:w=1.4:g=1.6,"
             f"acompressor=threshold=-18dB:ratio=2.5:attack=10:release=120,"
-            f"volume={settings.voice_volume:.3f},adelay=320|320[vo]"
+            f"volume={settings.voice_volume:.3f},adelay={delay_ms}|{delay_ms}[{vlbl}]"
         )
-        mix_labels.append("[vo]")
+        mix_labels.append(f"[{vlbl}]")
         in_idx += 1
 
     tail_fade_st = max(0.1, dur - 0.06)

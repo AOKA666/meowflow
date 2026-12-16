@@ -3,11 +3,35 @@ from __future__ import annotations
 import asyncio
 import subprocess
 from pathlib import Path
-from typing import List
+from typing import List, Tuple
 
 from backend.config import load_settings
 from backend.engine.audio_engine import video_has_audio_stream
 from backend.models import Shot, VideoProject
+
+
+def _probe_video_resolution(video_path: Path) -> Tuple[int, int]:
+    """Return (width, height) of the video stream via ffprobe, or (0, 0) on failure."""
+    try:
+        proc = subprocess.run(
+            [
+                "ffprobe", "-v", "error",
+                "-select_streams", "v:0",
+                "-show_entries", "stream=width,height",
+                "-of", "csv=s=x:p=0",
+                str(video_path),
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=10,
+        )
+        if proc.returncode == 0 and "x" in proc.stdout:
+            w_s, h_s = proc.stdout.strip().splitlines()[0].split("x", 1)
+            return int(w_s), int(h_s)
+    except Exception:
+        pass
+    return 0, 0
 
 
 def _run_ffmpeg(cmd: List[str], cwd: Path | None = None) -> None:
@@ -60,50 +84,92 @@ Style: CaptionWhite,Microsoft YaHei,54,&H00FFFFFF,&H000000FF,&H00000000,&H700000
 [Events]
 Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
 """
+    def _emit_sub_event(start_s: float, end_s: float, raw_text: str, sub_style: str) -> None:
+        safe_txt = raw_text.replace("{", "").replace("}", "").replace("\n", "\\N")
+        if sub_style == "alert_red":
+            style = "AlertRed"
+            fx = r"{\an5\pos(540,460)\fscx80\fscy80\t(0,110,\fscx118\fscy118)\t(110,220,\fscx100\fscy100)}"
+        elif sub_style == "caption_white":
+            style = "CaptionWhite"
+            fx = r"{\fad(200,200)}"
+        else:
+            style = "PopYellow"
+            fx = r"{\an5\pos(540,440)\fscx82\fscy82\t(0,110,\fscx114\fscy114)\t(110,210,\fscx100\fscy100)}"
+        events.append(
+            f"Dialogue: 0,{_fmt_ass_time(start_s)},{_fmt_ass_time(end_s)},{style},,0,0,0,,{fx}{safe_txt}"
+        )
+
     events: List[str] = []
     cursor = 0.0
     for shot in project.shots:
         dur = max(2.0, float(shot.duration_sec))
-        text = (shot.subtitle_text or "").strip()
-        if text and shot.subtitle_style != "none":
-            start = cursor + 0.35
-            end = min(cursor + dur - 0.25, start + 2.6)
-            safe_txt = text.replace("{", "").replace("}", "").replace("\n", "\\N")
-            if shot.subtitle_style == "alert_red":
-                style = "AlertRed"
-                fx = r"{\an5\pos(540,460)\fscx80\fscy80\t(0,110,\fscx118\fscy118)\t(110,220,\fscx100\fscy100)}"
-            elif shot.subtitle_style == "caption_white":
-                style = "CaptionWhite"
-                fx = r"{\fad(200,200)}"
-            else:
-                style = "PopYellow"
-                fx = r"{\an5\pos(540,440)\fscx82\fscy82\t(0,110,\fscx114\fscy114)\t(110,210,\fscx100\fscy100)}"
-            events.append(
-                f"Dialogue: 0,{_fmt_ass_time(start)},{_fmt_ass_time(end)},{style},,0,0,0,,{fx}{safe_txt}"
-            )
+        cue_subs = [
+            c for c in (shot.cues or [])
+            if (c.subtitle_text or "").strip() and c.subtitle_style != "none"
+        ]
+        if cue_subs:
+            cue_subs.sort(key=lambda c: float(c.at_sec))
+            for ci, c in enumerate(cue_subs):
+                at_s = max(0.15, min(dur - 0.5, float(c.at_sec)))
+                next_at = float(cue_subs[ci + 1].at_sec) - 0.12 if ci + 1 < len(cue_subs) else dur - 0.18
+                start = cursor + at_s
+                end = cursor + max(at_s + 0.6, min(at_s + 2.4, next_at, dur - 0.15))
+                _emit_sub_event(start, end, c.subtitle_text.strip(), c.subtitle_style)
+        else:
+            text = (shot.subtitle_text or "").strip()
+            if text and shot.subtitle_style != "none":
+                start = cursor + 0.35
+                end = min(cursor + dur - 0.25, start + 2.6)
+                _emit_sub_event(start, end, text, shot.subtitle_style)
         cursor += dur
 
     out_path.write_text(header + "\n".join(events) + "\n", encoding="utf-8-sig")
     return out_path
 
 
-def _render_single_shot_clip(shot: Shot, project_dir: Path, width: int, height: int, fps: int) -> Path:
+def _render_single_shot_clip(
+    shot: Shot,
+    project_dir: Path,
+    width: int,
+    height: int,
+    fps: int,
+    shot_idx: int = 0,
+    total_shots: int = 1,
+) -> Path:
     clips_dir = project_dir / "clips"
     clips_dir.mkdir(parents=True, exist_ok=True)
     out_clip = clips_dir / f"clip_{shot.shot_id:02d}.mp4"
 
+    settings = load_settings()
     dur = max(2.0, float(shot.duration_sec))
     audio_path = Path(shot.mixed_audio_path) if shot.mixed_audio_path else None
 
+    # JianYing-style ~0.12s black fade transitions between segments to hide cross-shot background drift
+    fade_filters: List[str] = []
+    if settings.black_fade_transition and total_shots > 1:
+        if shot_idx > 0:
+            fade_filters.append("fade=t=in:st=0.02:d=0.12")
+        if shot_idx < total_shots - 1:
+            fade_filters.append(f"fade=t=out:st={max(0.2, dur - 0.16):.2f}:d=0.12")
+    fade_suffix = ("," + ",".join(fade_filters)) if fade_filters else ""
+
     if shot.video_path and Path(shot.video_path).exists():
         # Normalize uploaded or AI-generated video clip to 9:16 1080x1920 30fps
-        settings = load_settings()
         vid_path = Path(shot.video_path)
         has_native_audio = settings.preserve_video_audio and video_has_audio_stream(vid_path)
-        vf = (
-            f"scale={width}:{height}:force_original_aspect_ratio=increase,"
-            f"crop={width}:{height},fps={fps},format=yuv420p"
-        )
+        in_w, in_h = _probe_video_resolution(vid_path)
+        is_low_res = settings.upscale_low_res and min(in_w, in_h) > 0 and min(in_w, in_h) < 720
+        if is_low_res:
+            # Free local Lanczos upscale + gentle fur sharpening for 480P HappyWan / Seedance clips
+            vf = (
+                f"scale={width}:{height}:force_original_aspect_ratio=increase:flags=lanczos,"
+                f"crop={width}:{height},unsharp=5:5:0.75:3:3:0.4,fps={fps}{fade_suffix},format=yuv420p"
+            )
+        else:
+            vf = (
+                f"scale={width}:{height}:force_original_aspect_ratio=increase,"
+                f"crop={width}:{height},fps={fps}{fade_suffix},format=yuv420p"
+            )
         cmd = [
             "ffmpeg", "-y",
             "-stream_loop", "-1",
@@ -163,8 +229,8 @@ def _render_single_shot_clip(shot: Shot, project_dir: Path, width: int, height: 
     vf = (
         f"scale={width}:{height}:force_original_aspect_ratio=increase,"
         f"crop={width}:{height},"
-        f"zoompan=z='{zoom_expr}':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d={frames}:s={width}x{height}:fps={fps},"
-        f"format=yuv420p"
+        f"zoompan=z='{zoom_expr}':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d={frames}:s={width}x{height}:fps={fps}"
+        f"{fade_suffix},format=yuv420p"
     )
     cmd = [
         "ffmpeg", "-y",
@@ -197,12 +263,13 @@ async def compose_final_video(project: VideoProject, project_dir: Path) -> Path:
 
     # Render individual shot clips in parallel (bounded by semaphore to keep CPU happy)
     sem = asyncio.Semaphore(3)
+    total_shots = len(project.shots)
 
-    async def _worker(shot: Shot) -> Path:
+    async def _worker(idx: int, shot: Shot) -> Path:
         async with sem:
-            return await asyncio.to_thread(_render_single_shot_clip, shot, project_dir, W, H, fps)
+            return await asyncio.to_thread(_render_single_shot_clip, shot, project_dir, W, H, fps, idx, total_shots)
 
-    clip_paths = await asyncio.gather(*[_worker(s) for s in project.shots])
+    clip_paths = await asyncio.gather(*[_worker(i, s) for i, s in enumerate(project.shots)])
 
     concat_list = project_dir / "concat_list.txt"
     lines = [f"file '{p.resolve().as_posix()}'" for p in clip_paths]
@@ -224,8 +291,12 @@ async def compose_final_video(project: VideoProject, project_dir: Path) -> Path:
         project_dir,
     )
 
-    # Step 2: Burn Douyin ASS subtitles if enabled and any subtitles exist
-    has_subs = any((s.subtitle_text or "").strip() and s.subtitle_style != "none" for s in project.shots)
+    # Step 2: Burn Douyin ASS subtitles if enabled and any shot or cue subtitles exist
+    has_subs = any(
+        ((s.subtitle_text or "").strip() and s.subtitle_style != "none")
+        or any((c.subtitle_text or "").strip() and c.subtitle_style != "none" for c in (s.cues or []))
+        for s in project.shots
+    )
     if settings.burn_subtitles and has_subs:
         build_douyin_ass_subtitles(project, project_dir / "subtitles.ass")
         await asyncio.to_thread(
