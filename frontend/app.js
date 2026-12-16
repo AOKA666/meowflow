@@ -3,6 +3,7 @@ const state = {
   styles: [],
   ideas: [],
   manualMode: false,
+  productionMode: "semi_auto",
   projects: [],
   settings: null,
   audioLib: null,
@@ -362,6 +363,19 @@ function renderProjectsGrid() {
     .map((p) => {
       const done = p.status === "completed";
       const videoUrl = p.final_video_path ? projectMediaUrl(p.final_video_path, p.project_id) : "";
+      const isSemi = (p.production_mode || "semi_auto") === "semi_auto";
+      const modeBadge = isSemi
+        ? `<span class="pill pill-green" title="半自动：出配音与首帧图，后期手动上传分镜视频">半自动</span>`
+        : `<span class="pill pill-blue" title="全自动：自动调API转视频并合成成片">全自动</span>`;
+      const missSfx = Number(p.sfx_match?.missing_count || 0);
+      const hitSfx = Number(p.sfx_match?.matched_count || 0);
+      const sfxBadge =
+        missSfx > 0
+          ? `<span class="pill pill-orange" style="cursor:pointer;" onclick="openEditor('${p.project_id}')" title="有 ${missSfx} 个分镜音效未在本地音效库匹配到，点击去上传一次即可永久复用">缺 ${missSfx} 音效</span>`
+          : hitSfx > 0
+            ? `<span class="pill pill-green" title="全部 ${hitSfx} 种音效已自动命中本地真实音效库">✓ 音效齐全</span>`
+            : "";
+      const runBtnText = isSemi ? "生成首帧与配音" : "全自动生成";
       return `
       <div class="proj-card">
         <div class="proj-top">
@@ -369,7 +383,11 @@ function renderProjectsGrid() {
             <div class="proj-title">${escapeHtml(p.title)}</div>
             <div class="proj-meta">${p.shots.length} 镜 · ${p.target_duration_sec}s · ${escapeHtml(p.style_name || "默认风格")}</div>
           </div>
-          ${statusPill(p.status)}
+          <div style="display:flex; gap:5px; align-items:center; flex-shrink:0; flex-wrap:wrap; justify-content:flex-end;">
+            ${sfxBadge}
+            ${modeBadge}
+            ${statusPill(p.status)}
+          </div>
         </div>
 
         <div class="prog-wrap">
@@ -386,7 +404,7 @@ function renderProjectsGrid() {
             ${
               done && videoUrl
                 ? `<button class="btn btn-primary btn-sm" onclick="openVideoModal('${escapeAttr(p.title)}', '${videoUrl}')">播放成片</button>`
-                : `<button class="btn btn-ghost btn-sm" onclick="runPipeline('${p.project_id}')">开始生成</button>`
+                : `<button class="btn btn-ghost btn-sm" onclick="runPipeline('${p.project_id}')">${runBtnText}</button>`
             }
           </div>
           <button class="btn btn-danger-text btn-sm" onclick="deleteProj('${p.project_id}')">删除</button>
@@ -397,6 +415,46 @@ function renderProjectsGrid() {
 }
 
 // ---------------- Step 1: Brainstorm Ideas -> Step 2: Confirm & Generate ----------------
+
+function applyStudioProductionMode(mode, persist = false) {
+  state.productionMode = mode === "full_auto" ? "full_auto" : "semi_auto";
+  const isSemi = state.productionMode === "semi_auto";
+  document.querySelectorAll("#studioModeSwitch .mode-opt").forEach((b) => {
+    b.classList.toggle("active", b.dataset.mode === state.productionMode);
+  });
+  const hint = $("studioModeHint");
+  if (hint) {
+    hint.textContent = isSemi
+      ? "半自动：自动出分镜、配音和首帧图（不扣视频 API 费），后期手动上传分镜视频后一键合成成片"
+      : "全自动：分镜 → 配音 → 首帧图 → 自动调 API 图生视频 → 自动合成 9:16 成片与剪映草稿";
+  }
+  const autoLbl = $("chkAutoRunLabel");
+  if (autoLbl) autoLbl.textContent = isSemi ? "确认后自动生成配音与首帧图（留待手动传视频）" : "确认后全自动生图、转视频并合成成片";
+  const manLbl = $("chkManualAutoRunLabel");
+  if (manLbl) manLbl.textContent = isSemi ? "创建后自动生成配音与首帧图（留待手动传视频）" : "创建后全自动生图、转视频并合成成片";
+  const launchBtn = $("launchBatchBtn");
+  if (launchBtn && !launchBtn.disabled) {
+    launchBtn.textContent = isSemi ? "半自动批量生成（出图+配音）" : "全自动批量生成成片";
+  }
+  const setSel = $("setDefaultProductionMode");
+  if (setSel) setSel.value = state.productionMode;
+  updateConfirmBtnLabel();
+
+  if (persist) {
+    api("/api/settings", {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ settings: { default_production_mode: state.productionMode } }),
+    }).catch(() => {});
+  }
+}
+
+document.querySelectorAll("#studioModeSwitch .mode-opt").forEach((btn) => {
+  btn.addEventListener("click", () => {
+    applyStudioProductionMode(btn.dataset.mode, true);
+    showToast(btn.dataset.mode === "semi_auto" ? "已切为「半自动」：后期手动上传分镜视频" : "已切为「全自动」：一键调用 API 转视频并合成");
+  });
+});
 
 $("toggleManualModeBtn").addEventListener("click", () => {
   state.manualMode = !state.manualMode;
@@ -440,7 +498,8 @@ function updateConfirmBtnLabel() {
   const selectedCount = state.ideas.filter((i) => i.selected && i.dish.trim()).length;
   const btn = $("confirmBatchBtn");
   if (btn) {
-    btn.textContent = selectedCount > 0 ? `✓ 确认已选（${selectedCount} 条）并批量生成` : "请至少勾选 1 条创意";
+    const modeSuffix = state.productionMode === "semi_auto" ? "半自动生成" : "全自动生成";
+    btn.textContent = selectedCount > 0 ? `✓ 确认已选（${selectedCount} 条）并${modeSuffix}` : "请至少勾选 1 条创意";
     btn.disabled = selectedCount === 0;
   }
 }
@@ -540,6 +599,7 @@ $("confirmBatchBtn").addEventListener("click", async () => {
         ideas: confirmed,
         style_id: $("batchStyleSelect").value || "builtin_orange_cat_cooking",
         auto_run: $("chkAutoRun").checked,
+        production_mode: state.productionMode,
         shot_count: parseInt($("batchShotCount").value, 10),
         use_llm: true,
         include_cat_litter_scoop: $("chkCatScoop").checked,
@@ -549,7 +609,12 @@ $("confirmBatchBtn").addEventListener("click", async () => {
     // Clear confirmed ideas after launching so workspace stays super clean
     state.ideas = [];
     renderIdeasList();
-    showToast(`✓ 已确认并启动 ${res.count} 条视频批量生产！`);
+    const missTip = res.total_missing_sfx > 0 ? `（提示：有 ${res.total_missing_sfx} 个分镜音效待上传，进「分镜剪辑」补传一次即可永久复用）` : "";
+    showToast(
+      (state.productionMode === "semi_auto"
+        ? `✓ 已启动 ${res.count} 条半自动任务`
+        : `✓ 已启动 ${res.count} 条全自动任务`) + missTip
+    );
     await loadProjects();
   } catch (e) {
     showToast(`批量启动失败：${e.message}`);
@@ -577,6 +642,7 @@ $("launchBatchBtn").addEventListener("click", async () => {
         dishes,
         style_id: $("batchStyleSelect").value || "builtin_orange_cat_cooking",
         auto_run: $("chkManualAutoRun").checked,
+        production_mode: state.productionMode,
         shot_count: parseInt($("batchShotCount").value, 10),
         use_llm: true,
         include_cat_litter_scoop: true,
@@ -585,13 +651,18 @@ $("launchBatchBtn").addEventListener("click", async () => {
     });
     $("batchDishesInput").value = "";
     document.querySelectorAll(".chip.active").forEach((c) => c.classList.remove("active"));
-    showToast(`已创建 ${res.count} 条视频任务`);
+    const missTip = res.total_missing_sfx > 0 ? `（提示：有 ${res.total_missing_sfx} 个分镜音效待补传，进分镜页传一次永久复用）` : "";
+    showToast(
+      (state.productionMode === "semi_auto"
+        ? `已创建 ${res.count} 条半自动任务`
+        : `已创建 ${res.count} 条全自动视频任务`) + missTip
+    );
     await loadProjects();
   } catch (e) {
     showToast(`创建失败：${e.message}`);
   } finally {
     btn.disabled = false;
-    btn.textContent = "直接批量生成";
+    btn.textContent = state.productionMode === "semi_auto" ? "半自动批量生成（出图+配音）" : "全自动批量生成成片";
   }
 });
 
@@ -651,7 +722,7 @@ function updateLiveBanner(proj) {
   const logs = proj.logs || [];
   const lastLog = logs.length ? logs[logs.length - 1] : "";
 
-  if (active || proj.status === "failed" || (proj.current_step && proj.current_step.includes("等待审图"))) {
+  if (active || proj.status === "failed" || (proj.current_step && (proj.current_step.includes("等待审图") || proj.current_step.includes("等待手动上传")))) {
     banner.style.display = "flex";
     banner.classList.toggle("done", !active && proj.status !== "failed");
     $("liveStepText").textContent = proj.current_step || "处理中...";
@@ -664,12 +735,55 @@ function updateLiveBanner(proj) {
   }
 }
 
+function updateEditorModeUI(proj) {
+  const mode = proj.production_mode === "full_auto" ? "full_auto" : "semi_auto";
+  const isSemi = mode === "semi_auto";
+  document.querySelectorAll("#editorModeSwitch .mode-opt").forEach((b) => {
+    b.classList.toggle("active", b.dataset.mode === mode);
+  });
+  const imgBtn = $("apiGenImagesTopBtn");
+  const semiUpBtn = $("semiUploadVideosTopBtn");
+  const vidBtn = $("apiGenVideosTopBtn");
+  const compBtn = $("sbRecomposeBtn");
+  if (imgBtn) imgBtn.textContent = isSemi ? "① 批量生首帧图" : "① 批量生首帧图（先审图）";
+  if (semiUpBtn) semiUpBtn.style.display = isSemi ? "inline-flex" : "none";
+  if (vidBtn) vidBtn.style.display = isSemi ? "none" : "inline-flex";
+  if (compBtn) {
+    compBtn.classList.toggle("btn-primary", isSemi);
+    compBtn.classList.toggle("btn-ghost", !isSemi);
+    if (!compBtn.disabled) compBtn.textContent = isSemi ? "③ 合成 9:16 成片" : "仅合成成片";
+  }
+}
+
+document.querySelectorAll("#editorModeSwitch .mode-opt").forEach((btn) => {
+  btn.addEventListener("click", async () => {
+    if (!state.currentProjectId) return;
+    const mode = btn.dataset.mode;
+    try {
+      const updated = await api(`/api/projects/${state.currentProjectId}/mode`, {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ production_mode: mode }),
+      });
+      updateEditorModeUI(updated);
+      updateGallerySummary(updated);
+      showToast(mode === "semi_auto" ? "本项目已切为「半自动」：上传各镜视频后直接合成" : "本项目已切为「全自动」：可一键调用 API 转视频并合成");
+      await loadProjects();
+    } catch (e) {
+      showToast(`切换失败：${e.message}`);
+    }
+  });
+});
+
 function updateGallerySummary(proj) {
   const realImgs = proj.shots.filter((s) => s.image_path && (s.image_path.includes("_keyframe") || s.image_path.includes("_custom"))).length;
   const realVids = proj.shots.filter((s) => Boolean(s.video_path)).length;
   const el = $("gallerySummary");
   if (el) {
-    el.textContent = `真实首帧图 ${realImgs}/${proj.shots.length} · 真实视频 ${realVids}/${proj.shots.length}（点击分镜图可放大，单张不满意点「重画首帧」）`;
+    const isSemi = (proj.production_mode || "semi_auto") === "semi_auto";
+    el.textContent = isSemi
+      ? `半自动模式 · 首帧图 ${realImgs}/${proj.shots.length} · 已传视频 ${realVids}/${proj.shots.length}（导入各镜分镜视频后点右上角「合成 9:16 成片」）`
+      : `全自动模式 · 首帧图 ${realImgs}/${proj.shots.length} · 视频 ${realVids}/${proj.shots.length}（点击分镜图可放大，单张不满意点「重画首帧」）`;
   }
 }
 
@@ -696,12 +810,142 @@ function buildMediaBadgeHtml(s) {
   return `<span class="pill pill-gray">分镜卡</span>`;
 }
 
+function renderSfxMatchPanel(proj) {
+  const panel = $("sfxMatchPanel");
+  if (!panel) return;
+  const sm = proj.sfx_match;
+  if (!sm || sm.total_unique === 0) {
+    panel.style.display = "none";
+    return;
+  }
+  panel.style.display = "block";
+  const isAllOk = sm.missing_count === 0;
+  panel.className = `sfx-match-panel ${isAllOk ? "ok" : "warn"}`;
+
+  if (isAllOk) {
+    panel.innerHTML = `
+      <div class="sfx-match-head">
+        <div class="sfx-match-title">✓ 音效库自动匹配完成：本片全部 ${sm.matched_count} 种音效已命中本地真实音效库，直接免 API 复用</div>
+        <button type="button" class="btn btn-ghost btn-sm" onclick="openAudioLibraryTab()">管理音效库</button>
+      </div>`;
+    return;
+  }
+
+  const avail = sm.available_real || [];
+  const remapOptions = avail
+    .map((a) => `<option value="${escapeAttr(a.tag)}">${escapeHtml(a.name)}</option>`)
+    .join("");
+
+  const rowsHtml = (sm.missing || [])
+    .map((m) => {
+      const shotsLabel = (m.shot_ids || []).map((id) => `#${String(id).padStart(2, "0")}`).join(", ");
+      const remapHtml = avail.length
+        ? `<select class="select-sm sfx-remap-sel" onchange="remapProjectSfx('${proj.project_id}', '${escapeAttr(m.tag)}', this.value, this)" title="或者改用你音效库里已有的音效">
+             <option value="">改用已有...</option>
+             ${remapOptions}
+           </select>`
+        : "";
+      return `
+        <div class="sfx-miss-item">
+          <div class="sfx-miss-info">
+            <div class="sfx-miss-name">${escapeHtml(m.name)}</div>
+            <div class="sfx-miss-meta">${escapeHtml(m.tag)} · 用于镜头 ${shotsLabel}</div>
+          </div>
+          <div class="sfx-miss-actions">
+            ${remapHtml}
+            <label class="btn btn-primary btn-sm" style="cursor:pointer;">
+              上传并复用
+              <input type="file" accept="audio/*" style="display:none;" onchange="uploadMissingSfx('${proj.project_id}', '${escapeAttr(m.tag)}', '${escapeAttr(m.name)}', '${escapeAttr(m.role || "spot")}', this)" />
+            </label>
+          </div>
+        </div>`;
+    })
+    .join("");
+
+  panel.innerHTML = `
+    <div class="sfx-match-head">
+      <div class="sfx-match-title">⚠️ 音效库自动匹配：已命中 ${sm.matched_count} 种，另有 <strong>${sm.missing_count} 种</strong>未在本地音效库找到（上传一次后全片及后续作品永久复用）</div>
+      <button type="button" class="btn btn-ghost btn-sm" onclick="openAudioLibraryTab()">打开音效库</button>
+    </div>
+    <div class="sfx-miss-grid">${rowsHtml}</div>`;
+}
+
+function buildShotSfxChipsHtml(proj, shotId) {
+  const list = proj.sfx_match?.shot_sfx_status?.[String(shotId)] || [];
+  if (!list.length) return "";
+  return list
+    .map((it) => {
+      if (it.matched && it.url) {
+        return `<span class="sfx-chip hit" onclick="playSound('${escapeAttr(it.url)}')" title="已匹配本地真实音效（点击试听）">✓ ${escapeHtml(it.name)}</span>`;
+      }
+      return `<label class="sfx-chip miss" title="本地音效库未找到，点此上传一次即可入库永久复用">
+        ⚠ ${escapeHtml(it.name)} · 上传
+        <input type="file" accept="audio/*" style="display:none;" onchange="uploadMissingSfx('${proj.project_id}', '${escapeAttr(it.tag)}', '${escapeAttr(it.name)}', '${escapeAttr(it.role || "spot")}', this)" />
+      </label>`;
+    })
+    .join("");
+}
+
+window.openAudioLibraryTab = () => {
+  switchTab("library");
+  const btn = document.querySelector('.subtab-btn[data-subtab="audio"]');
+  if (btn) btn.click();
+};
+
+window.uploadMissingSfx = async (pid, tag, name, role, inputEl) => {
+  const file = inputEl?.files?.[0];
+  if (!file) return;
+  showToast(`正在将「${name || tag}」存入音效库并自动重混相关镜头...`);
+  try {
+    const fd = new FormData();
+    fd.append("tag", tag);
+    fd.append("name", name || tag);
+    fd.append("role", role || "spot");
+    fd.append("file", file);
+    const res = await api(`/api/projects/${pid}/upload-missing-sfx`, { method: "POST", body: fd });
+    state.audioLib = null;
+    renderEditor(res.project);
+    const cnt = (res.remixed_shots || []).length;
+    showToast(`✓ 「${name || tag}」已入库永久复用，并自动重混了本片 ${cnt} 个镜头！`);
+    loadProjects();
+  } catch (e) {
+    showToast(`上传音效失败：${e.message}`);
+  } finally {
+    if (inputEl) inputEl.value = "";
+  }
+};
+
+window.remapProjectSfx = async (pid, fromTag, toTag, selEl) => {
+  if (!toTag) return;
+  showToast(`正在替换为库内已有音效并重新混音...`);
+  try {
+    const res = await api(`/api/projects/${pid}/remap-sfx`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ from_tag: fromTag, to_tag: toTag }),
+    });
+    renderEditor(res.project);
+    showToast(`✓ 已替换为库内音效并重混 ${(res.remixed_shots || []).length} 个镜头！`);
+    loadProjects();
+  } catch (e) {
+    showToast(`替换失败：${e.message}`);
+    if (selEl) selEl.value = "";
+  }
+};
+
 function patchEditorLive(proj) {
   $("sbProjectMeta").textContent = `${proj.shots.length} 镜 · ${proj.target_duration_sec}s · ${proj.current_step}`;
+  updateEditorModeUI(proj);
   updateLiveBanner(proj);
+  renderSfxMatchPanel(proj);
   updateGallerySummary(proj);
 
   proj.shots.forEach((s) => {
+    const card = document.querySelector(`.shot-card[data-shot-id="${s.shot_id}"]`);
+    if (card) {
+      const sfxBar = card.querySelector(".shot-sfx-bar");
+      if (sfxBar) sfxBar.innerHTML = buildShotSfxChipsHtml(proj, s.shot_id);
+    }
     const sig = shotSignature(s, proj.updated_at);
     if (state.shotSigs[s.shot_id] !== sig) {
       state.shotSigs[s.shot_id] = sig;
@@ -763,7 +1007,9 @@ function renderEditor(proj) {
   $("sbCoverTitle").textContent = proj.cover_title || "";
   $("sbDouyinCaption").textContent = proj.douyin_caption || "";
 
+  updateEditorModeUI(proj);
   updateLiveBanner(proj);
+  renderSfxMatchPanel(proj);
   updateGallerySummary(proj);
   state.lastVideoKey = `${proj.status}|${proj.final_video_path || ""}|${proj.updated_at}`;
   updatePreviewVideo(proj);
@@ -781,7 +1027,7 @@ function renderEditor(proj) {
           <div class="shot-thumb" title="点击查看大图">${thumb}</div>
           <button class="btn btn-ghost btn-sm" onclick="regenShotImageOnly('${proj.project_id}', ${s.shot_id})">重画首帧</button>
           <label class="btn btn-ghost btn-sm" style="cursor:pointer;">
-            替换素材
+            上传视频/换图
             <input type="file" accept="video/*,image/*" style="display:none;" onchange="uploadShotMedia('${proj.project_id}', ${s.shot_id}, this)" />
           </label>
         </div>
@@ -851,6 +1097,8 @@ function renderEditor(proj) {
               </div>
             </div>
           </details>
+
+          <div class="shot-sfx-bar">${buildShotSfxChipsHtml(proj, s.shot_id)}</div>
 
           <div class="shot-foot">
             <label class="check-pill" style="font-size:12px;">
@@ -976,6 +1224,26 @@ async function handleBatchMediaUpload(inputEl, kindLabel) {
 $("batchUploadImagesInput").addEventListener("change", (e) => handleBatchMediaUpload(e.target, "首帧图"));
 $("batchUploadVideosInput").addEventListener("change", (e) => handleBatchMediaUpload(e.target, "视频素材"));
 
+$("refreshProjectAudioBtn").addEventListener("click", async () => {
+  if (!state.currentProjectId) return;
+  const btn = $("refreshProjectAudioBtn");
+  btn.disabled = true;
+  btn.textContent = "配音与音效刷新中...";
+  try {
+    await saveAllShotsSilent(state.currentProjectId);
+    const res = await api(`/api/projects/${state.currentProjectId}/refresh-audio?foley=true&force_foley=true`, { method: "POST" });
+    renderEditor(res.project);
+    const extra = res.foley_count > 0 ? `（已按画面生成 ${res.foley_count} 镜自然 Foley）` : "（已按当前配置重混音轨）";
+    const warn = res.warnings?.length ? ` · 提示：${res.warnings[0]}` : "";
+    showToast(`✓ 全片音轨已刷新${extra}${warn}`);
+  } catch (e) {
+    showToast(`刷新音效失败：${e.message}`);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = "🔊 刷新自然音效";
+  }
+});
+
 window.regenShotImageOnly = async (pid, shotId) => {
   const card = document.querySelector(`.shot-card[data-shot-id="${shotId}"]`);
   if (card) {
@@ -1034,7 +1302,8 @@ $("sbRecomposeBtn").addEventListener("click", async () => {
     showToast(`合成失败：${e.message}`);
   } finally {
     btn.disabled = false;
-    btn.textContent = "合成 9:16 成片";
+    const cur = state.projects.find((p) => p.project_id === state.currentProjectId);
+    btn.textContent = (cur && cur.production_mode === "full_auto") ? "仅合成成片" : "③ 合成 9:16 成片";
   }
 });
 
@@ -1042,52 +1311,143 @@ $("sbRecomposeBtn").addEventListener("click", async () => {
 
 async function loadAudioLibrary() {
   state.audioLib = await api("/api/audio/library");
+  const badge = $("realSfxCountBadge");
+  if (badge) badge.textContent = `已就绪 ${state.audioLib.real_sfx_count || 0} 条`;
   $("bgmGrid").innerHTML = state.audioLib.bgm
     .map(
       (b) => `
       <div class="audio-tile">
         <div class="audio-tile-top">
           <span>${escapeHtml(b.name)}</span>
-          <span class="pill ${b.is_custom ? "pill-green" : "pill-gray"}">${b.is_custom ? "自定义" : "内置"}</span>
+          <span class="pill ${b.is_custom ? "pill-green" : "pill-gray"}">${b.is_custom ? "真实 BGM" : "电子占位(已屏蔽)"}</span>
         </div>
         <div class="audio-tile-btns">
           <button class="btn btn-ghost btn-sm" onclick="playSound('${b.url}')">试听</button>
           <label class="btn btn-ghost btn-sm" style="cursor:pointer;">
-            替换
+            上传真实 BGM
             <input type="file" accept="audio/*" style="display:none;" onchange="uploadAudio('bgm','${b.mood}',this)" />
           </label>
+          ${b.is_custom ? `<button class="btn btn-danger-text btn-sm" onclick="deleteRealAudio('bgm','${b.mood}')">移除</button>` : ""}
         </div>
       </div>`
     )
     .join("");
-  renderSfxList("");
+  renderSfxList($("sfxSearch")?.value || "");
 }
 
 function renderSfxList(keyword) {
   const kw = (keyword || "").trim().toLowerCase();
+  const onlyReal = Boolean($("sfxOnlyRealChk")?.checked);
   const list = (state.audioLib?.sfx || []).filter(
-    (s) => !kw || s.name.toLowerCase().includes(kw) || s.tag.toLowerCase().includes(kw)
+    (s) =>
+      (!onlyReal || s.is_custom) &&
+      (!kw || s.name.toLowerCase().includes(kw) || s.tag.toLowerCase().includes(kw))
   );
+  const srcLabels = {
+    elevenlabs: "AI真音效(EL)",
+    fal_mmaudio: "AI真音效(MM)",
+    local_webhook: "AI真音效(本地)",
+    custom: "已上传·免API",
+  };
+  if (!list.length) {
+    $("sfxGrid").innerHTML = `<div class="empty-box" style="grid-column:1/-1;">${onlyReal ? "还没有上传真实音效，点右上角「📁 批量上传常用音效」即可一次导入" : "没有匹配的音效"}</div>`;
+    return;
+  }
   $("sfxGrid").innerHTML = list
     .map(
       (s) => `
       <div class="audio-tile">
         <div class="audio-tile-top">
           <span>${escapeHtml(s.name)}</span>
-          <span class="pill ${s.is_custom ? "pill-green" : "pill-gray"}">${s.is_custom ? "已替换" : "内置"}</span>
+          <span class="pill ${s.is_custom ? "pill-green" : "pill-gray"}">${s.is_custom ? (srcLabels[s.source] || "真实音效") : "电子占位(已屏蔽)"}</span>
         </div>
-        <div class="audio-tile-sub">${s.tag}</div>
-        <div class="audio-tile-btns">
+        <div class="audio-tile-sub">${s.tag} · ${s.role === "ambient" ? "环境铺底" : "动作踩点"}${s.is_user_defined ? " · 自定义" : ""}</div>
+        <div class="audio-tile-btns" style="flex-wrap:wrap;">
           <button class="btn btn-ghost btn-sm" onclick="playSound('${s.url}')">试听</button>
           <label class="btn btn-ghost btn-sm" style="cursor:pointer;">
-            上传真实音效
+            ${s.is_custom ? "替换" : "上传真实音效"}
             <input type="file" accept="audio/*" style="display:none;" onchange="uploadAudio('sfx','${s.tag}',this)" />
           </label>
+          ${s.is_user_defined ? "" : `<button class="btn btn-ghost btn-sm" onclick="aiGenSfx('${s.tag}', this)">AI生成</button>`}
+          ${s.is_custom ? `<button class="btn btn-danger-text btn-sm" onclick="deleteRealAudio('sfx','${s.tag}')">${s.is_user_defined ? "删除" : "移除"}</button>` : ""}
         </div>
       </div>`
     )
     .join("");
 }
+
+$("batchUploadSfxInput").addEventListener("change", async (e) => {
+  const files = e.target.files;
+  if (!files || !files.length) return;
+  const fd = new FormData();
+  Array.from(files).forEach((f) => fd.append("files", f));
+  fd.append("auto_match", "true");
+  showToast(`正在批量导入 ${files.length} 个真实音效...`);
+  try {
+    const res = await api("/api/audio/upload-batch", { method: "POST", body: fd });
+    const matched = (res.imported || []).filter((x) => x.matched_preset).length;
+    const custom = (res.imported || []).length - matched;
+    showToast(`✓ 已导入 ${res.count} 条真实音效（匹配内置 ${matched} 条，新增自定义 ${custom} 条），写剧本和混音将直接调用！`);
+    await loadAudioLibrary();
+  } catch (err) {
+    showToast(`批量上传失败：${err.message}`);
+  } finally {
+    e.target.value = "";
+  }
+});
+
+$("sfxOnlyRealChk").addEventListener("change", () => renderSfxList($("sfxSearch")?.value || ""));
+
+window.deleteRealAudio = async (kind, tag) => {
+  if (!confirm("确认移除该真实音频？")) return;
+  await api(`/api/audio/${kind}/${tag}`, { method: "DELETE" });
+  showToast("已移除");
+  await loadAudioLibrary();
+};
+
+window.aiGenSfx = async (tag, btn) => {
+  if (btn) {
+    btn.disabled = true;
+    btn.textContent = "生成中...";
+  }
+  try {
+    await api(`/api/audio/generate-sfx/${tag}?force=true`, { method: "POST" });
+    showToast(`✓ 已为「${tag}」生成自然真实音效并永久缓存！`);
+    await loadAudioLibrary();
+  } catch (e) {
+    showToast(e.message);
+  } finally {
+    if (btn) {
+      btn.disabled = false;
+      btn.textContent = "AI生成";
+    }
+  }
+};
+
+$("batchGenSfxBtn").addEventListener("click", async () => {
+  const btn = $("batchGenSfxBtn");
+  btn.disabled = true;
+  btn.textContent = "批量生成真实音效中...";
+  try {
+    const res = await api("/api/audio/generate-sfx-batch", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ limit: 12 }),
+    });
+    await loadAudioLibrary();
+    if (res.message) {
+      showToast(res.message);
+    } else {
+      const failTxt = res.failed?.length ? `，失败 ${res.failed.length} 条` : "";
+      showToast(`✓ 已批量生成 ${res.generated.length} 条自然真实音效并永久缓存${failTxt}`);
+    }
+  } catch (e) {
+    showToast(e.message);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = "✨ 批量 AI 生成常用真音效";
+  }
+});
 
 $("sfxSearch").addEventListener("input", (e) => renderSfxList(e.target.value));
 
@@ -1143,6 +1503,10 @@ function applySettingsUI(s) {
 
   $("setVideoProvider").value = s.video_provider || "volc_seedance";
   $("setLowCostHybrid").checked = Boolean(s.low_cost_hybrid_mode);
+  if ($("setDefaultProductionMode")) {
+    $("setDefaultProductionMode").value = s.default_production_mode || "semi_auto";
+  }
+  applyStudioProductionMode(s.default_production_mode || "semi_auto", false);
   $("setSeedanceBaseUrl").value = s.seedance_base_url || "https://ark.cn-beijing.volces.com/api/v3";
   $("setSeedanceModel").value = s.seedance_model || "doubao-seedance-2-5-flash";
   $("setSeedanceRes").value = s.seedance_resolution || "720p";
@@ -1150,6 +1514,11 @@ function applySettingsUI(s) {
   $("setDashscopeT2i").value = s.dashscope_t2i_model || "wanx2.1-t2i-turbo";
   $("setDashscopeI2v").value = s.dashscope_i2v_model || "wan2.6-i2v-flash";
   $("setWebhookUrl").value = s.custom_webhook_url || "";
+  $("setSfxProvider").value = s.sfx_provider || "custom_only";
+  $("setSfxApiBaseUrl").value = s.sfx_api_base_url || "";
+  $("setPreserveVideoAudio").checked = s.preserve_video_audio !== false;
+  $("setVideoAudioVol").value = s.video_audio_volume ?? 0.85;
+  $("setUseBuiltinSynthBgm").checked = Boolean(s.use_builtin_synth_bgm);
   $("setTtsProvider").value = s.tts_provider;
   $("setVoiceVol").value = s.voice_volume;
   $("setSfxVol").value = s.sfx_volume;
@@ -1166,6 +1535,7 @@ function applySettingsUI(s) {
     ["kling_access_key", "setKlingAk", "badge-kling_access_key"],
     ["kling_secret_key", "setKlingSk", null],
     ["siliconflow_api_key", "setSiliconKey", null],
+    ["sfx_api_key", "setSfxApiKey", "badge-sfx_api_key"],
   ];
 
   keyMap.forEach(([field, inputId, badgeId]) => {
@@ -1247,6 +1617,7 @@ async function saveSettings(clearKeys = []) {
         relay_extra_headers_json: $("setRelayHeaders").value.trim(),
         video_provider: videoProvider,
         low_cost_hybrid_mode: $("setLowCostHybrid").checked,
+        default_production_mode: $("setDefaultProductionMode") ? $("setDefaultProductionMode").value : state.productionMode,
         seedance_base_url: $("setSeedanceBaseUrl").value.trim(),
         seedance_model: $("setSeedanceModel").value.trim(),
         seedance_resolution: $("setSeedanceRes").value,
@@ -1259,6 +1630,12 @@ async function saveSettings(clearKeys = []) {
         kling_secret_key: $("setKlingSk").value.trim(),
         siliconflow_api_key: $("setSiliconKey").value.trim(),
         custom_webhook_url: $("setWebhookUrl").value.trim(),
+        sfx_provider: $("setSfxProvider").value,
+        sfx_api_key: $("setSfxApiKey").value.trim(),
+        sfx_api_base_url: $("setSfxApiBaseUrl").value.trim(),
+        preserve_video_audio: $("setPreserveVideoAudio").checked,
+        video_audio_volume: parseFloat($("setVideoAudioVol").value) || 0.85,
+        use_builtin_synth_bgm: $("setUseBuiltinSynthBgm").checked,
         tts_provider: $("setTtsProvider").value,
         voice_volume: parseFloat($("setVoiceVol").value) || 1.25,
         sfx_volume: parseFloat($("setSfxVol").value) || 0.85,
@@ -1288,7 +1665,7 @@ async function saveSettings(clearKeys = []) {
 
 $("saveSettingsBtn").addEventListener("click", () => saveSettings([]));
 
-["setLlmKey", "setRelayKey", "setSeedanceKey", "setDashscopeKey", "setKlingAk", "setKlingSk", "setSiliconKey", "setWebhookUrl"].forEach((id) => {
+["setLlmKey", "setRelayKey", "setSeedanceKey", "setDashscopeKey", "setKlingAk", "setKlingSk", "setSiliconKey", "setWebhookUrl", "setSfxApiKey"].forEach((id) => {
   const el = $(id);
   if (el) {
     el.addEventListener("keydown", (ev) => {

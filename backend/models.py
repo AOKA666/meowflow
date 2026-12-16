@@ -75,6 +75,7 @@ class Shot(BaseModel):
     image_path: Optional[str] = None
     video_path: Optional[str] = None
     voice_path: Optional[str] = None
+    foley_audio_path: Optional[str] = None
     mixed_audio_path: Optional[str] = None
     status: Literal["pending", "generating", "ready", "failed"] = "pending"
     error_message: Optional[str] = None
@@ -90,6 +91,7 @@ class VideoProject(BaseModel):
     ending_style: str = ""
     aspect_ratio: Literal["9:16", "16:9"] = "9:16"
     target_duration_sec: float = 72.0
+    production_mode: Literal["full_auto", "semi_auto"] = "semi_auto"
     status: Literal["draft", "queued", "scripting", "voicing", "visualizing", "composing", "completed", "failed"] = "draft"
     progress: int = 0
     current_step: str = "准备就绪"
@@ -131,6 +133,7 @@ class BatchCreateRequest(BaseModel):
     ideas: List[IdeaItem] = Field(default_factory=list)
     style_id: str = "builtin_orange_cat_cooking"
     auto_run: bool = True
+    production_mode: Literal["full_auto", "semi_auto"] = "semi_auto"
     shot_count: int = Field(default=10, ge=6, le=20)
     use_llm: bool = True
     ending_preference: Optional[str] = None
@@ -180,6 +183,7 @@ class AppSettings(BaseModel):
 
     # Low-cost hybrid toggle: only generate AI video for core conflict shots, rest use cheap keyframe + Ken Burns
     low_cost_hybrid_mode: bool = True
+    default_production_mode: Literal["full_auto", "semi_auto"] = "semi_auto"
 
     # Volcengine Ark / Third-party Seedance I2V API
     seedance_base_url: str = "https://ark.cn-beijing.volces.com/api/v3"
@@ -198,10 +202,23 @@ class AppSettings(BaseModel):
     siliconflow_image_model: str = "Kwai-Kolors/Kolors"
     custom_webhook_url: str = ""
 
-    # Audio / TTS settings
+    # Audio / TTS / Natural SFX settings
     tts_provider: Literal["edge_tts", "openai_tts", "minimax_tts"] = "edge_tts"
     tts_api_key: str = ""
     tts_base_url: str = "https://api.openai.com/v1"
+    sfx_provider: Literal[
+        "custom_only",
+        "fal_mmaudio",
+        "elevenlabs",
+        "local_webhook",
+        "none",
+        "builtin_synth",
+    ] = "custom_only"
+    sfx_api_key: str = ""
+    sfx_api_base_url: str = ""
+    preserve_video_audio: bool = True
+    video_audio_volume: float = 0.85
+    use_builtin_synth_bgm: bool = False
     tts_voices: Dict[str, str] = Field(default_factory=lambda: {
         "silver_cat": "zh-CN-XiaoyiNeural",
         "orange_cat": "zh-CN-YunxiNeural",

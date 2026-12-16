@@ -4,6 +4,7 @@ import asyncio
 import base64
 import hashlib
 import hmac
+import io
 import json
 import re
 import textwrap
@@ -606,6 +607,27 @@ def _image_to_data_uri(path: Path) -> str:
     return f"data:image/{mime};base64,{b64}"
 
 
+def _compress_ref_image_bytes(path: Path, max_side: int = 1024) -> Tuple[bytes, str, str]:
+    """Downscale & JPEG-compress character reference images (~2MB PNG -> ~100KB JPEG) to prevent relay chunked-read drops."""
+    try:
+        with Image.open(path) as im:
+            rgb = im.convert("RGB")
+            rgb.thumbnail((max_side, max_side), Image.Resampling.LANCZOS)
+            buf = io.BytesIO()
+            rgb.save(buf, format="JPEG", quality=88, optimize=True)
+            return buf.getvalue(), "image/jpeg", f"{path.stem}.jpg"
+    except Exception:
+        ext = path.suffix.lower().lstrip(".")
+        mime = "image/jpeg" if ext in ("jpg", "jpeg") else ("image/webp" if ext == "webp" else "image/png")
+        return path.read_bytes(), mime, path.name
+
+
+def _ref_image_to_data_uri(path: Path) -> str:
+    raw, mime, _ = _compress_ref_image_bytes(path)
+    b64 = base64.b64encode(raw).decode("ascii")
+    return f"data:{mime};base64,{b64}"
+
+
 async def _extract_image_bytes_from_response(data: Any, client: httpx.AsyncClient) -> Optional[bytes]:
     """
     Flexibly extract generated image bytes from OpenAI Responses API, Images API,
@@ -747,7 +769,7 @@ async def _generate_openai_relay_image(
             content_blocks: List[Dict[str, Any]] = []
             for idx, (char, img_p) in enumerate(ref_chars, start=1):
                 content_blocks.append({"type": "input_text", "text": f"角色参考图 {idx}：{char.name}"})
-                content_blocks.append({"type": "input_image", "image_url": _image_to_data_uri(img_p)})
+                content_blocks.append({"type": "input_image", "image_url": _ref_image_to_data_uri(img_p)})
             content_blocks.append({"type": "input_text", "text": full_prompt})
 
             async def _call_responses_stream(tools_spec: List[Dict[str, Any]]) -> Tuple[int, str, Optional[bytes]]:
@@ -762,6 +784,9 @@ async def _generate_openai_relay_image(
                 completed_resp: Optional[Dict[str, Any]] = None
                 text_chunks: List[str] = []
                 raw_preview: List[str] = []
+                created_tools_empty = False
+                is_codex_node = False
+                stream_error: str = ""
 
                 async with client.stream("POST", f"{base_url}/responses", headers=headers, json=payload) as r:
                     if r.status_code >= 400:
@@ -784,6 +809,15 @@ async def _generate_openai_relay_image(
                             continue
 
                         ev_type = ev.get("type", "")
+                        if ev_type == "codex.response.metadata":
+                            is_codex_node = True
+                        if ev_type == "response.created" and isinstance(ev.get("response"), dict):
+                            srv_tools = ev["response"].get("tools")
+                            if isinstance(srv_tools, list) and len(srv_tools) == 0:
+                                created_tools_empty = True
+                        if ev_type in ("error", "response.failed"):
+                            err_obj = ev.get("error") or (ev.get("response") or {}).get("error") or ev
+                            stream_error = str(err_obj)[:240]
                         # 1. Partial image event
                         if ev.get("partial_image_b64"):
                             partial_b64 = ev["partial_image_b64"]
@@ -812,60 +846,97 @@ async def _generate_openai_relay_image(
                         return 200, "", extracted
                 if partial_b64:
                     return 200, "", base64.b64decode(partial_b64)
-                if text_chunks:
-                    extracted = await _extract_image_from_text("".join(text_chunks), client)
+                full_text = "".join(text_chunks).strip()
+                if full_text:
+                    extracted = await _extract_image_from_text(full_text, client)
                     if extracted:
                         return 200, "", extracted
+                    reason = "中转站路由到了无生图工具的 Codex 节点（tools=[]），" if (is_codex_node or created_tools_empty) else ""
+                    return 200, f"{reason}模型仅返回文本：{full_text[:180]}", None
+                if stream_error:
+                    return 200, f"流式错误：{stream_error}", None
                 return 200, f"流式响应未包含图片数据，片段：{' | '.join(raw_preview)[:260]}", None
 
-            status_code, err_msg, img_bytes = await _call_responses_stream(
-                [{"type": "image_generation", "size": "1024x1536", "quality": "medium"}]
-            )
-            if status_code >= 400:
-                # Retry with minimal image_generation tool schema
-                status_code, err_msg, img_bytes = await _call_responses_stream(
-                    [{"type": "image_generation"}]
-                )
-            if status_code >= 400:
-                raise RuntimeError(f"中转站 Responses HTTP {status_code}: {err_msg}")
+            last_err = ""
+            img_bytes: Optional[bytes] = None
+            tool_specs = [
+                [{"type": "image_generation", "size": "1024x1536", "quality": "medium"}],
+                [{"type": "image_generation"}],
+                [{"type": "image_generation", "size": "1024x1536", "quality": "medium"}],
+            ]
+            for attempt, spec in enumerate(tool_specs, start=1):
+                try:
+                    status_code, err_msg, img_bytes = await _call_responses_stream(spec)
+                except (httpx.RemoteProtocolError, httpx.ReadError, httpx.TimeoutException) as net_exc:
+                    last_err = f"第{attempt}次流式传输中断：{net_exc}"
+                    if attempt < len(tool_specs):
+                        await asyncio.sleep(1.5 * attempt)
+                        continue
+                    raise RuntimeError(f"中转站 Responses 多次重试仍中断：{last_err}") from net_exc
+
+                if img_bytes:
+                    break
+                last_err = f"HTTP {status_code}: {err_msg}" if status_code >= 400 else err_msg
+                # Retry if node lacked image_generation tool, returned text-only, or 5xx/429/400 schema mismatch
+                if attempt < len(tool_specs):
+                    await asyncio.sleep(1.5 * attempt)
+
             if not img_bytes:
-                raise RuntimeError(f"中转站 Responses 未返回图片：{err_msg}")
+                raise RuntimeError(f"中转站 Responses 重试{len(tool_specs)}次仍未返回图片：{last_err}")
             out_path.write_bytes(img_bytes)
             return out_path
 
         # Mode B: Standard OpenAI Images API (/images/edits when ref images exist, else /images/generations)
         if wire == "images_api":
-            if ref_chars:
-                edit_headers = {k: v for k, v in headers.items() if k.lower() != "content-type"}
-                files = []
-                for _, img_p in ref_chars:
-                    ext = img_p.suffix.lower().lstrip(".")
-                    mime = "image/jpeg" if ext in ("jpg", "jpeg") else "image/png"
-                    files.append(("image[]", (img_p.name, img_p.read_bytes(), mime)))
-                form = {
-                    "model": settings.relay_model.strip() or "gpt-image-1",
-                    "prompt": full_prompt,
-                    "size": "1024x1536",
-                }
-                r = await client.post(f"{base_url}/images/edits", headers=edit_headers, data=form, files=files)
-            else:
-                r = await client.post(
-                    f"{base_url}/images/generations",
-                    headers=headers,
-                    json={
-                        "model": settings.relay_model.strip() or "gpt-image-1",
-                        "prompt": full_prompt,
-                        "size": "1024x1536",
-                        "n": 1,
-                    },
-                )
-            if r.status_code >= 400:
-                raise RuntimeError(f"中转站 Images HTTP {r.status_code}: {r.text[:260]}")
-            img_bytes = await _extract_image_bytes_from_response(r.json(), client)
-            if not img_bytes:
-                raise RuntimeError(f"中转站 Images 未返回图片：{r.text[:260]}")
-            out_path.write_bytes(img_bytes)
-            return out_path
+            last_err = ""
+            for attempt in range(1, 3):
+                try:
+                    if ref_chars:
+                        edit_headers = {k: v for k, v in headers.items() if k.lower() != "content-type"}
+                        files = []
+                        for _, img_p in ref_chars:
+                            raw_bytes, mime, fname = _compress_ref_image_bytes(img_p)
+                            files.append(("image[]", (fname, raw_bytes, mime)))
+                        form = {
+                            "model": settings.relay_model.strip() or "gpt-image-2.5",
+                            "prompt": full_prompt,
+                            "size": "1024x1536",
+                        }
+                        r = await client.post(f"{base_url}/images/edits", headers=edit_headers, data=form, files=files)
+                    else:
+                        r = await client.post(
+                            f"{base_url}/images/generations",
+                            headers=headers,
+                            json={
+                                "model": settings.relay_model.strip() or "gpt-image-2.5",
+                                "prompt": full_prompt,
+                                "size": "1024x1536",
+                                "n": 1,
+                            },
+                        )
+                except (httpx.RemoteProtocolError, httpx.ReadError, httpx.TimeoutException) as net_exc:
+                    last_err = f"网络传输中断：{net_exc}"
+                    if attempt < 2:
+                        await asyncio.sleep(1.5)
+                        continue
+                    raise RuntimeError(f"中转站 Images 重试后仍失败：{last_err}") from net_exc
+
+                if r.status_code >= 400:
+                    last_err = f"HTTP {r.status_code}: {r.text[:260]}"
+                    if r.status_code >= 500 or r.status_code == 429:
+                        if attempt < 2:
+                            await asyncio.sleep(1.5)
+                            continue
+                    raise RuntimeError(f"中转站 Images {last_err}")
+
+                img_bytes = await _extract_image_bytes_from_response(r.json(), client)
+                if img_bytes:
+                    out_path.write_bytes(img_bytes)
+                    return out_path
+                last_err = f"未返回图片：{r.text[:260]}"
+                if attempt < 2:
+                    await asyncio.sleep(1.5)
+            raise RuntimeError(f"中转站 Images {last_err}")
 
         # Mode C: Chat Completions Multimodal Image Output
         content_parts: List[Dict[str, Any]] = []

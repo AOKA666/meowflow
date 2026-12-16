@@ -65,6 +65,7 @@ def settings_with_status(settings: AppSettings) -> Dict[str, Any]:
         "kling_secret_key": {"saved": bool(settings.kling_secret_key.strip()), "masked": mask_secret(settings.kling_secret_key)},
         "siliconflow_api_key": {"saved": bool(settings.siliconflow_api_key.strip()), "masked": mask_secret(settings.siliconflow_api_key)},
         "tts_api_key": {"saved": bool(settings.tts_api_key.strip()), "masked": mask_secret(settings.tts_api_key)},
+        "sfx_api_key": {"saved": bool(settings.sfx_api_key.strip()), "masked": mask_secret(settings.sfx_api_key)},
         "custom_webhook_url": {"saved": bool(settings.custom_webhook_url.strip()), "masked": settings.custom_webhook_url.strip()},
     }
     return data

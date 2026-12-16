@@ -13,6 +13,8 @@ assets/sfx/
 assets/bgm/
 assets/characters/
 assets/tts_preview.mp3
+assets/.real_audio_manifest.json
+assets/.custom_sfx_catalog.json
 
 # Python & IDE caches
 __pycache__/

@@ -25,7 +25,13 @@ from backend.config import (
     save_settings,
     settings_with_status,
 )
-from backend.engine.audio_engine import synthesize_voice
+from backend.engine.audio_engine import (
+    build_shot_audio,
+    generate_project_audio,
+    generate_project_foley_and_remix,
+    generate_sfx_asset,
+    synthesize_voice,
+)
 from backend.engine.character_store import (
     delete_character,
     list_characters,
@@ -56,8 +62,15 @@ from backend.engine.pipeline import (
 from backend.engine.sfx_library import (
     BGM_CATALOG,
     SFX_CATALOG,
+    analyze_project_sfx_match,
+    delete_real_audio,
     ensure_builtin_audio_assets,
+    get_all_sfx_catalog,
     list_audio_library,
+    mark_audio_real,
+    match_preset_sfx_tag,
+    match_sfx_tag_smart,
+    register_custom_sfx,
 )
 from backend.engine.style_learner import (
     delete_style,
@@ -199,6 +212,7 @@ SECRET_FIELDS = (
     "kling_secret_key",
     "siliconflow_api_key",
     "tts_api_key",
+    "sfx_api_key",
 )
 
 
@@ -365,7 +379,7 @@ async def get_audio_library() -> Dict[str, Any]:
 @app.post("/api/audio/upload/{kind}/{tag}")
 async def upload_custom_audio(kind: str, tag: str, file: UploadFile = File(...)) -> Dict[str, Any]:
     if kind == "sfx":
-        if tag not in SFX_CATALOG:
+        if tag not in get_all_sfx_catalog():
             raise HTTPException(400, f"未知音效标签: {tag}")
         target_dir = SFX_DIR
     elif kind == "bgm":
@@ -376,12 +390,134 @@ async def upload_custom_audio(kind: str, tag: str, file: UploadFile = File(...))
         raise HTTPException(400, "kind 必须为 sfx 或 bgm")
 
     ext = Path(file.filename or ".mp3").suffix.lower()
-    if ext not in (".mp3", ".wav", ".m4a", ".ogg"):
+    if ext not in (".mp3", ".wav", ".m4a", ".ogg", ".flac"):
         ext = ".mp3"
     dest = target_dir / f"{tag}{ext}"
+    # Remove any older extension so newly uploaded real audio takes precedence cleanly
+    for old_ext in (".mp3", ".wav", ".m4a", ".ogg", ".flac"):
+        old = target_dir / f"{tag}{old_ext}"
+        if old != dest and old.exists():
+            old.unlink(missing_ok=True)
     with dest.open("wb") as f:
         shutil.copyfileobj(file.file, f)
+    mark_audio_real(kind, tag, source="custom")
     return {"ok": True, "tag": tag, "filename": dest.name, "url": f"/assets/{kind}/{dest.name}"}
+
+
+@app.post("/api/audio/upload-batch")
+async def upload_batch_sfx(
+    files: List[UploadFile] = File(...),
+    role: str = Form("auto"),
+    auto_match: bool = Form(True),
+) -> Dict[str, Any]:
+    """
+    Batch upload multiple real SFX audio files at once.
+    - If filename matches a built-in preset (by tag or Chinese keywords), replaces that preset directly.
+    - Otherwise automatically registers it as a new custom SFX so DeepSeek storyboard & mixer call it automatically!
+    """
+    if not files:
+        raise HTTPException(400, "请至少选择 1 个音效文件（mp3/wav/m4a/ogg/flac）")
+
+    ambient_kws = ("炒菜", "热油", "柴火", "冒泡", "煮汤", "流水", "冲洗", "菜市场", "环境", "雨", "风", "背景", "呼噜", "嗡嗡", "切菜")
+    imported: List[Dict[str, Any]] = []
+
+    for f in files:
+        fname = f.filename or ""
+        ext = Path(fname).suffix.lower()
+        if ext not in (".mp3", ".wav", ".m4a", ".ogg", ".flac"):
+            continue
+        stem = Path(fname).stem.strip() or f"sfx_{uuid.uuid4().hex[:5]}"
+        matched_tag = match_preset_sfx_tag(stem) if auto_match else None
+
+        if matched_tag:
+            tag = matched_tag
+            display_name = SFX_CATALOG[tag]["name"]
+            is_preset = True
+        else:
+            inferred_role = role if role in ("spot", "ambient") else (
+                "ambient" if any(kw in stem for kw in ambient_kws) else "spot"
+            )
+            tag = register_custom_sfx(name=stem, role=inferred_role, desc=stem)
+            display_name = stem
+            is_preset = False
+
+        dest = SFX_DIR / f"{tag}{ext}"
+        for old_ext in (".mp3", ".wav", ".m4a", ".ogg", ".flac"):
+            old = SFX_DIR / f"{tag}{old_ext}"
+            if old != dest and old.exists():
+                old.unlink(missing_ok=True)
+        with dest.open("wb") as out:
+            shutil.copyfileobj(f.file, out)
+        mark_audio_real("sfx", tag, source="custom")
+        imported.append({
+            "filename": fname,
+            "tag": tag,
+            "name": display_name,
+            "matched_preset": is_preset,
+        })
+
+    if not imported:
+        raise HTTPException(400, "未识别到有效的音频文件（支持 mp3 / wav / m4a / ogg / flac）")
+
+    return {"ok": True, "count": len(imported), "imported": imported}
+
+
+@app.delete("/api/audio/{kind}/{tag}")
+async def api_delete_real_audio(kind: str, tag: str) -> Dict[str, Any]:
+    if kind not in ("sfx", "bgm"):
+        raise HTTPException(400, "kind 必须为 sfx 或 bgm")
+    delete_real_audio(kind, tag)
+    ensure_builtin_audio_assets()
+    return {"ok": True, "tag": tag}
+
+
+@app.post("/api/audio/generate-sfx/{tag}")
+async def api_generate_single_sfx(tag: str, force: bool = True) -> Dict[str, Any]:
+    if tag not in SFX_CATALOG:
+        raise HTTPException(400, f"未知音效标签: {tag}")
+    try:
+        out_p = await generate_sfx_asset(tag, force=force)
+        return {"ok": True, "tag": tag, "filename": out_p.name, "url": f"/assets/sfx/{out_p.name}"}
+    except Exception as exc:
+        raise HTTPException(400, str(exc))
+
+
+class BatchGenSfxReq(BaseModel):
+    tags: List[str] = []
+    limit: int = 12
+
+
+@app.post("/api/audio/generate-sfx-batch")
+async def api_generate_batch_sfx(req: BatchGenSfxReq) -> Dict[str, Any]:
+    from backend.engine.sfx_library import resolve_sfx_path
+
+    if req.tags:
+        targets = [t for t in req.tags if t in SFX_CATALOG]
+    else:
+        # Prioritize highest-frequency cooking & comedy SFX tags first
+        priority = [
+            "sizzle_cook", "wok_clank", "knife_chop", "fire_crackle", "soup_bubble", "steam_hiss",
+            "pour_liquid", "water_splash", "slap_hit", "heavy_bonk", "cat_scream", "cat_hiss_angry",
+            "cat_meow_sad", "dog_bark_chase", "goose_honk", "rooster_crow", "whoosh", "plate_crash",
+            "firecracker_boom", "awkward_silence", "wooden_lid_thud", "clink_bowls",
+        ]
+        ordered = priority + [t for t in SFX_CATALOG if t not in priority]
+        targets = [t for t in ordered if resolve_sfx_path(t, allow_builtin_synth=False) is None][: max(1, min(60, req.limit))]
+
+    if not targets:
+        return {"ok": True, "generated": [], "failed": [], "message": "常用真实音效均已就绪，无需重复生成"}
+
+    generated: List[str] = []
+    failed: List[str] = []
+    for t in targets:
+        try:
+            await generate_sfx_asset(t, force=False)
+            generated.append(t)
+        except Exception as exc:
+            failed.append(f"{t}: {exc}")
+            if "请先在" in str(exc):
+                raise HTTPException(400, str(exc))
+    return {"ok": True, "generated": generated, "failed": failed}
 
 
 class TTSPreviewReq(BaseModel):
@@ -400,9 +536,15 @@ async def preview_tts(req: TTSPreviewReq) -> Dict[str, Any]:
 
 # ---------------- Projects & Batch Factory ----------------
 
+def _project_payload(proj) -> Dict[str, Any]:
+    data = proj.model_dump()
+    data["sfx_match"] = analyze_project_sfx_match(proj.shots)
+    return data
+
+
 @app.get("/api/projects")
 async def api_list_projects():
-    return [p.model_dump() for p in list_projects()]
+    return [_project_payload(p) for p in list_projects()]
 
 
 @app.get("/api/projects/{project_id}")
@@ -410,7 +552,7 @@ async def api_get_project(project_id: str):
     proj = load_project(project_id)
     if not proj:
         raise HTTPException(404, "项目不存在")
-    return proj.model_dump()
+    return _project_payload(proj)
 
 
 @app.delete("/api/projects/{project_id}")
@@ -423,7 +565,9 @@ async def api_delete_project(project_id: str):
 @app.post("/api/projects/batch")
 async def api_batch_create(req: BatchCreateRequest):
     created = await create_batch_projects(req)
-    return {"ok": True, "count": len(created), "projects": [p.model_dump() for p in created]}
+    payloads = [_project_payload(p) for p in created]
+    total_missing = sum(int((p.get("sfx_match") or {}).get("missing_count", 0)) for p in payloads)
+    return {"ok": True, "count": len(created), "total_missing_sfx": total_missing, "projects": payloads}
 
 
 @app.post("/api/projects/{project_id}/run")
@@ -438,7 +582,145 @@ async def api_run_project(project_id: str, force_visuals: bool = False):
 @app.post("/api/projects/{project_id}/compose")
 async def api_recompose_project(project_id: str):
     proj = await recompose_project_video(project_id)
-    return proj.model_dump()
+    return _project_payload(proj)
+
+
+@app.post("/api/projects/{project_id}/refresh-audio")
+async def api_refresh_project_audio(project_id: str, foley: bool = True, force_foley: bool = False):
+    proj = load_project(project_id)
+    if not proj:
+        raise HTTPException(404, "项目不存在")
+    pdir = project_dir_for(project_id)
+    if foley:
+        foley_cnt, warns = await generate_project_foley_and_remix(proj, pdir, force_foley=force_foley)
+    else:
+        await generate_project_audio(proj, pdir, auto_ai_sfx=True)
+        foley_cnt, warns = 0, []
+    save_project(proj)
+    return {"ok": True, "foley_count": foley_cnt, "warnings": warns, "project": _project_payload(proj)}
+
+
+@app.post("/api/projects/{project_id}/upload-missing-sfx")
+async def api_upload_missing_sfx(
+    project_id: str,
+    tag: str = Form(...),
+    name: str = Form(""),
+    role: str = Form("spot"),
+    file: UploadFile = File(...),
+):
+    """
+    Upload a missing SFX ONCE directly from the storyboard editor:
+    1. Permanently saves & registers it in assets/sfx/ so all future projects reuse it automatically.
+    2. Updates any shot using that tag and immediately re-mixes those shots' audio tracks!
+    """
+    proj = load_project(project_id)
+    if not proj:
+        raise HTTPException(404, "项目不存在")
+
+    raw_tag = (tag or "").strip()
+    if not raw_tag:
+        raise HTTPException(400, "缺少音效标签 tag")
+
+    ext = Path(file.filename or ".mp3").suffix.lower()
+    if ext not in (".mp3", ".wav", ".m4a", ".ogg", ".flac"):
+        ext = ".mp3"
+
+    # Determine canonical storage tag (keep preset tag as-is; for non-ASCII custom tags create safe filename tag)
+    if raw_tag in SFX_CATALOG or raw_tag in get_all_sfx_catalog():
+        store_tag = raw_tag
+        if store_tag not in SFX_CATALOG:
+            register_custom_sfx(name=name or raw_tag, role=role, tag=store_tag)
+    else:
+        store_tag = register_custom_sfx(name=name or raw_tag, role=role)
+
+    dest = SFX_DIR / f"{store_tag}{ext}"
+    for old_ext in (".mp3", ".wav", ".m4a", ".ogg", ".flac"):
+        old = SFX_DIR / f"{store_tag}{old_ext}"
+        if old != dest and old.exists():
+            old.unlink(missing_ok=True)
+    with dest.open("wb") as out:
+        shutil.copyfileobj(file.file, out)
+    mark_audio_real("sfx", store_tag, source="custom")
+
+    # Update shot tags if canonicalized, and immediately re-mix every shot using this SFX
+    pdir = project_dir_for(project_id)
+    remixed: List[int] = []
+    for s in proj.shots:
+        updated_tags = []
+        used = False
+        for t in s.sfx_tags or []:
+            norm = match_sfx_tag_smart(t)
+            if t == raw_tag or norm == raw_tag or norm == store_tag:
+                updated_tags.append(store_tag)
+                used = True
+            else:
+                updated_tags.append(t)
+        if used:
+            # Preserve order while deduplicating
+            s.sfx_tags = list(dict.fromkeys(updated_tags))
+            await build_shot_audio(s, pdir, auto_ai_sfx=False)
+            remixed.append(s.shot_id)
+
+    save_project(proj)
+    return {
+        "ok": True,
+        "tag": store_tag,
+        "filename": dest.name,
+        "remixed_shots": remixed,
+        "project": _project_payload(proj),
+    }
+
+
+class RemapSfxReq(BaseModel):
+    from_tag: str
+    to_tag: str
+
+
+@app.post("/api/projects/{project_id}/remap-sfx")
+async def api_remap_project_sfx(project_id: str, req: RemapSfxReq):
+    """Replace an unuploaded SFX tag with an existing real SFX from the library across this project and remix."""
+    proj = load_project(project_id)
+    if not proj:
+        raise HTTPException(404, "项目不存在")
+    from_t = (req.from_tag or "").strip()
+    to_t = (req.to_tag or "").strip()
+    if not from_t or not to_t:
+        raise HTTPException(400, "缺少原标签或目标标签")
+
+    pdir = project_dir_for(project_id)
+    remixed: List[int] = []
+    for s in proj.shots:
+        new_tags = []
+        changed = False
+        for t in s.sfx_tags or []:
+            if t == from_t or match_sfx_tag_smart(t) == from_t:
+                new_tags.append(to_t)
+                changed = True
+            else:
+                new_tags.append(t)
+        if changed:
+            s.sfx_tags = list(dict.fromkeys(new_tags))
+            await build_shot_audio(s, pdir, auto_ai_sfx=False)
+            remixed.append(s.shot_id)
+
+    save_project(proj)
+    return {"ok": True, "remixed_shots": remixed, "project": _project_payload(proj)}
+
+
+class ProjectModeReq(BaseModel):
+    production_mode: str
+
+
+@app.put("/api/projects/{project_id}/mode")
+async def api_set_project_mode(project_id: str, req: ProjectModeReq):
+    if req.production_mode not in ("full_auto", "semi_auto"):
+        raise HTTPException(400, "production_mode 必须为 full_auto 或 semi_auto")
+    proj = load_project(project_id)
+    if not proj:
+        raise HTTPException(404, "项目不存在")
+    proj.production_mode = req.production_mode  # type: ignore[assignment]
+    save_project(proj)
+    return _project_payload(proj)
 
 
 class ShotUpdateReq(BaseModel):
@@ -468,19 +750,23 @@ async def api_update_shot(project_id: str, shot_id: int, req: ShotUpdateReq):
     if not shot:
         raise HTTPException(404, "镜头不存在")
     updates = req.model_dump(exclude_none=True)
+    if "sfx_tags" in updates and isinstance(updates["sfx_tags"], list):
+        updates["sfx_tags"] = list(dict.fromkeys(
+            match_sfx_tag_smart(t) for t in updates["sfx_tags"] if match_sfx_tag_smart(t)
+        ))
     for k, v in updates.items():
         setattr(shot, k, v)
     proj.target_duration_sec = round(sum(s.duration_sec for s in proj.shots), 1)
     save_project(proj)
     export_prompt_pack(proj, project_dir_for(project_id))
-    return proj.model_dump()
+    return _project_payload(proj)
 
 
 @app.post("/api/projects/{project_id}/shots/{shot_id}/regenerate")
 async def api_regen_shot(project_id: str, shot_id: int, audio: bool = True, visual: bool = True):
     try:
         proj = await regenerate_single_shot(project_id, shot_id, regen_audio=audio, regen_visual=visual)
-        return proj.model_dump()
+        return _project_payload(proj)
     except ValueError as e:
         raise HTTPException(404, str(e))
 
@@ -516,7 +802,7 @@ async def api_upload_shot_media(project_id: str, shot_id: int, file: UploadFile 
         raise HTTPException(400, "仅支持 mp4/mov/webm 视频或 jpg/png/webp 图片")
 
     save_project(proj)
-    return {"ok": True, "shot_id": shot_id, "project": proj.model_dump()}
+    return {"ok": True, "shot_id": shot_id, "project": _project_payload(proj)}
 
 
 @app.get("/api/projects/{project_id}/prompt-pack")
@@ -575,7 +861,7 @@ async def api_regen_shot_image_only(project_id: str, shot_id: int):
     from backend.engine.visual_engine import generate_shot_image_only
     await generate_shot_image_only(shot, proj, project_dir_for(project_id), force_regenerate=True)
     save_project(proj)
-    return proj.model_dump()
+    return _project_payload(proj)
 
 
 def _natural_sort_key(name: str):
@@ -633,7 +919,7 @@ async def api_batch_upload_media(
         raise HTTPException(400, "未识别到有效的图片（jpg/png/webp）或视频（mp4/mov/webm）文件")
 
     save_project(proj)
-    return {"ok": True, "count": len(updated_shots), "updated_shots": updated_shots, "project": proj.model_dump()}
+    return {"ok": True, "count": len(updated_shots), "updated_shots": updated_shots, "project": _project_payload(proj)}
 
 
 # ---------------- Static Mounts & Frontend ----------------

@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Dict, List, Optional
 
 from backend.config import PROJECTS_DIR, load_settings
-from backend.engine.audio_engine import build_shot_audio, generate_project_audio
+from backend.engine.audio_engine import build_shot_audio, generate_project_audio, generate_project_foley_and_remix
 from backend.engine.jianying_exporter import export_jianying_draft, export_prompt_pack
 from backend.engine.storyboard import generate_storyboard_builtin, generate_storyboard_with_llm
 from backend.engine.video_composer import compose_final_video
@@ -80,26 +80,22 @@ def _log(project: VideoProject, msg: str, step: Optional[str] = None, progress: 
 
 async def run_project_pipeline(project_id: str, force_visuals: bool = False) -> VideoProject:
     """
-    Full automated 5-stage production pipeline for one video project:
-    1. Ensure storyboard script exists (15%)
-    2. Generate 4-layer audio: Edge-TTS voiceover + Comedy SFX + BGM mix (45%)
-    3. Generate visual keyframes/videos via configured AI provider or fast animatic (75%)
-    4. Compose 9:16 1080x1920 MP4 with Douyin pop-up subtitles via FFmpeg (92%)
-    5. Export JianYing (剪映) draft package + Markdown Prompt Pack (100%)
+    Production pipeline for one video project, respecting project.production_mode:
+    - semi_auto: Storyboard -> 4-layer audio -> First-frame images ONLY -> stop for manual video upload.
+    - full_auto: Storyboard -> 4-layer audio -> First-frame images -> API I2V -> FFmpeg 9:16 compose + JianYing draft.
     """
     project = load_project(project_id)
     if not project:
         raise ValueError(f"项目不存在: {project_id}")
 
     pdir = project_dir_for(project_id)
-    settings = load_settings()
     project.error_message = None
 
     try:
-        # Stage 1: Storyboard check
+        # Stage 1: Ensure storyboard script exists
         if not project.shots:
             project.status = "scripting"
-            _log(project, "正在生成 5 幕爆款分镜剧本...", "生成分镜脚本", 12)
+            _log(project, "正在生成 5 幕爆款分镜剧本...", "生成分镜脚本", 10)
             gen = await generate_storyboard_with_llm(project_id, project.dish)
             project.shots = gen.shots
             project.title = gen.title
@@ -109,43 +105,17 @@ async def run_project_pipeline(project_id: str, force_visuals: bool = False) -> 
             project.douyin_caption = gen.douyin_caption
             project.used_gags = gen.used_gags
             project.target_duration_sec = gen.target_duration_sec
+            save_project(project)
 
-        # Stage 2: Voiceover + 4-Layer SFX/BGM Mixing
-        project.status = "voicing"
-        _log(project, f"正在为 {len(project.shots)} 个镜头自动配音并混音 4 层音轨...", "自动配音与4层混音", 28)
-        await generate_project_audio(project, pdir)
-        _log(project, "所有镜头配音、喜剧音效与分段 BGM 混音完成", "音轨混音完成", 48)
+        # Semi-auto mode: generate audio + first-frame images only, then pause for manual video uploads
+        if project.production_mode == "semi_auto":
+            return await run_stage_images(project_id, force=force_visuals, chain_videos=False)
 
-        # Stage 3: Visual Assets (Animatic / DashScope Wanx / Kling / SiliconFlow / Custom)
-        project.status = "visualizing"
-        _log(project, f"正在执行视觉生成（引擎：{settings.visual_provider}）...", "批量生成分镜视觉素材", 56)
-        sem = asyncio.Semaphore(3)
-
-        async def _vis_worker(s):
-            async with sem:
-                await generate_shot_visual(s, project, pdir, force_regenerate=force_visuals)
-
-        await asyncio.gather(*[_vis_worker(s) for s in project.shots])
-        _log(project, f"全部 {len(project.shots)} 个镜头视觉素材准备就绪", "视觉素材就绪", 76)
-
-        # Stage 4: FFmpeg 9:16 Video Composition + Douyin Subtitles
-        project.status = "composing"
-        _log(project, "正在用 FFmpeg 合成 1080×1920 竖屏成片并烧录抖音花字字幕...", "合成 9:16 竖屏成片", 84)
-        final_mp4 = await compose_final_video(project, pdir)
-        _log(project, f"成片合成成功：{final_mp4.name}", "导出剪映草稿与提示词包", 94)
-
-        # Stage 5: Prompt Pack & JianYing Draft Export
-        export_prompt_pack(project, pdir)
-        if settings.auto_export_jianying:
-            draft_dir = export_jianying_draft(project, pdir)
-            _log(project, f"剪映草稿包已导出：{draft_dir.name}/", "全部生产完成", 100)
-        else:
-            project.progress = 100
-            project.current_step = "全部生产完成"
-
-        project.status = "completed"
-        save_project(project)
-        return project
+        # Full-auto mode: Stage 1 (Audio + First-frame images) -> Stage 2 (API I2V + FFmpeg compose + JianYing draft)
+        project = await run_stage_images(project_id, force=force_visuals, chain_videos=True)
+        if project.status == "failed":
+            return project
+        return await run_stage_videos(project_id, force=force_visuals, auto_compose=True, start_pct=50)
 
     except Exception as exc:
         project.status = "failed"
@@ -192,18 +162,20 @@ async def create_batch_projects(req: BatchCreateRequest) -> List[VideoProject]:
                 style_id=req.style_id,
                 idea=idea,
             )
+        proj.production_mode = req.production_mode
         if req.auto_run:
             proj.status = "queued"
-            proj.current_step = "已加入批量自动化队列"
+            proj.current_step = (
+                "已加入全自动生成队列"
+                if req.production_mode == "full_auto"
+                else "已加入半自动队列（生成配音与首帧图）"
+            )
         save_project(proj)
         export_prompt_pack(proj, project_dir_for(pid))
         created.append(proj)
 
     if req.auto_run and created:
-        # Image-First Safety Gate: if using any real image/video API, run Stage 1 (Audio + First-Frame Images ONLY)
-        # so the user inspects all images before spending on video generation!
-        settings = load_settings()
-        if settings.image_provider != "preview_animatic" or settings.video_provider in ("dashscope_wanx", "kling_api"):
+        if req.production_mode == "semi_auto":
             asyncio.create_task(_run_batch_images_queue([p.project_id for p in created]))
         else:
             asyncio.create_task(_run_batch_queue([p.project_id for p in created]))
@@ -264,9 +236,9 @@ async def regenerate_single_shot(project_id: str, shot_id: int, regen_audio: boo
     return project
 
 
-async def run_stage_images(project_id: str, force: bool = False) -> VideoProject:
+async def run_stage_images(project_id: str, force: bool = False, chain_videos: bool = False) -> VideoProject:
     """
-    Stage 1 Batch (Image-First Gate):
+    Stage 1 Batch (Image-First Gate / Semi-Auto Mode):
     Generates voiceover/SFX audio + ONLY first-frame images for every shot, saving
     live progress after EACH shot so the UI shows exact progress with zero video spend.
     """
@@ -286,17 +258,18 @@ async def run_stage_images(project_id: str, force: bool = False) -> VideoProject
         if settings.image_provider == "dashscope_wanx"
         else settings.image_provider
     )
+    mode_tag = "全自动·阶段1首帧图" if chain_videos else ("半自动·首帧图与配音" if project.production_mode == "semi_auto" else "阶段1·审图模式")
     _log(
         project,
-        f"【阶段1·审图模式】开始使用 {img_model_label} 批量生成 {total} 张首帧图（参考角色库={settings.use_character_refs}，不调用视频API）...",
+        f"【{mode_tag}】开始使用 {img_model_label} 批量生成 {total} 张首帧图（参考角色库={settings.use_character_refs}，不调用视频API）...",
         f"正在用 {img_model_label} 生成首帧图 0 / {total}",
-        8,
+        6 if chain_videos else 8,
     )
 
     # Ensure audio tracks exist too so user can preview voice while reviewing images
     missing_audio = any(not s.mixed_audio_path or not Path(s.mixed_audio_path).exists() for s in project.shots)
     if missing_audio:
-        _log(project, "同步生成配音与四层音效...", "正在生成配音与音效", 15)
+        _log(project, "同步生成配音与四层音效...", "正在生成配音与音效", 12 if chain_videos else 15)
         await generate_project_audio(project, pdir)
 
     completed = 0
@@ -309,7 +282,7 @@ async def run_stage_images(project_id: str, force: bool = False) -> VideoProject
             save_project(project)
             await generate_shot_image_only(s, project, pdir, force_regenerate=force)
             completed += 1
-            pct = 15 + int(completed / total * 80)
+            pct = (12 + int(completed / total * 33)) if chain_videos else (15 + int(completed / total * 80))
             err_hint = f"（注意：{s.error_message}）" if s.error_message else ""
             _log(
                 project,
@@ -319,19 +292,41 @@ async def run_stage_images(project_id: str, force: bool = False) -> VideoProject
             )
 
     await asyncio.gather(*[_w(s) for s in project.shots])
+    if chain_videos:
+        _log(
+            project,
+            f"✓ 全部 {total} 张首帧图已生成，全自动模式继续进入阶段2（图生视频并合成）...",
+            f"首帧图已完成 ({total}/{total}) · 即将转视频",
+            48,
+        )
+        return project
+
     project.status = "draft"
-    _log(
-        project,
-        f"✓ 全部 {total} 张首帧图已生成！请先检查每张图片，确认没问题后再点「确认转视频并合成」。",
-        f"首帧图已完成 ({total}/{total}) · 等待审图确认",
-        100,
-    )
+    if project.production_mode == "semi_auto":
+        _log(
+            project,
+            f"✓ 全部 {total} 张首帧图与配音已就绪（半自动模式）！请手动上传各镜分镜视频（支持「批量导入视频」或单镜上传），完成后点「合成 9:16 成片」。",
+            f"首帧图已完成 ({total}/{total}) · 等待手动上传分镜视频",
+            100,
+        )
+    else:
+        _log(
+            project,
+            f"✓ 全部 {total} 张首帧图已生成！请先检查每张图片，确认没问题后再点「确认转视频并合成」。",
+            f"首帧图已完成 ({total}/{total}) · 等待审图确认",
+            100,
+        )
     return project
 
 
-async def run_stage_videos(project_id: str, force: bool = False, auto_compose: bool = True) -> VideoProject:
+async def run_stage_videos(
+    project_id: str,
+    force: bool = False,
+    auto_compose: bool = True,
+    start_pct: int = 10,
+) -> VideoProject:
     """
-    Stage 2 Batch (After User Confirms Images):
+    Stage 2 Batch (After User Confirms Images or Full-Auto Stage 2):
     Converts confirmed first-frame images into 5s AI video clips (I2V), saving live
     progress after each shot, and automatically composes the final 9:16 MP4.
     """
@@ -348,11 +343,12 @@ async def run_stage_videos(project_id: str, force: bool = False, auto_compose: b
         project,
         f"【阶段2·图生视频】正在基于已确认首帧图批量转视频（引擎：{settings.video_provider}）...",
         f"正在图生视频 0 / {total}",
-        10,
+        start_pct,
     )
 
     completed = 0
     sem = asyncio.Semaphore(2)
+    span = max(20, 82 - start_pct)
 
     async def _w(s):
         nonlocal completed
@@ -361,7 +357,7 @@ async def run_stage_videos(project_id: str, force: bool = False, auto_compose: b
             save_project(project)
             await generate_shot_video_from_image(s, project, pdir, force_regenerate=force)
             completed += 1
-            pct = 10 + int(completed / total * 70)
+            pct = start_pct + int(completed / total * span)
             _log(
                 project,
                 f"镜头 #{s.shot_id:02d} 视频处理完成（{completed}/{total}）",
@@ -370,6 +366,17 @@ async def run_stage_videos(project_id: str, force: bool = False, auto_compose: b
             )
 
     await asyncio.gather(*[_w(s) for s in project.shots])
+
+    # If Video-to-Audio Foley engine (MMAudio / Local Webhook) is active, generate synced Foley now!
+    if settings.sfx_provider in ("fal_mmaudio", "local_webhook"):
+        has_v2a = bool(settings.sfx_api_key.strip()) or (
+            settings.sfx_provider == "local_webhook" and bool(settings.sfx_api_base_url.strip())
+        )
+        if has_v2a:
+            _log(project, "正在按真实视频画面生成同步自然 Foley 音效并重新混音...", "AI 画面对轨配音效", 84)
+            ok_cnt, warns = await generate_project_foley_and_remix(project, pdir, force_foley=False)
+            warn_txt = f"（部分回退：{len(warns)}镜）" if warns else ""
+            _log(project, f"画面对轨自然音效完成：{ok_cnt}/{total} 镜{warn_txt}", "音效混音就绪", 87)
 
     if auto_compose:
         project.status = "composing"
@@ -425,8 +432,11 @@ async def recompose_project_video(project_id: str) -> VideoProject:
         raise ValueError("项目不存在")
     pdir = project_dir_for(project_id)
     project.status = "composing"
-    _log(project, "正在根据最新分镜修改重新合成成片...", "重新合成 9:16 成片", 82)
+    _log(project, "正在按最新音效配置刷新音轨并合成 9:16 成片...", "刷新音轨与合成成片", 76)
     try:
+        # Refresh mixed audio tracks so current sfx_provider / real SFX / volume changes apply immediately
+        await generate_project_audio(project, pdir, auto_ai_sfx=False)
+        _log(project, "音轨刷新完成，正在合成 9:16 竖屏成片与剪映草稿...", "合成 9:16 成片", 86)
         await compose_final_video(project, pdir)
         export_prompt_pack(project, pdir)
         if load_settings().auto_export_jianying:

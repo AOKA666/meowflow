@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>MewFlows · 短剧批量创作台</title>
-  <link rel="stylesheet" href="/static/styles.css?v=2.8" />
+  <link rel="stylesheet" href="/static/styles.css?v=3.0" />
 </head>
 <body>
   <!-- Slim Clean Topbar -->
@@ -53,6 +53,18 @@
           </div>
         </div>
 
+        <!-- Production Mode Switcher (Full Auto vs Semi Auto) -->
+        <div class="mode-bar">
+          <div class="mode-bar-left">
+            <span class="mode-bar-label">生成模式</span>
+            <div class="mode-switch" id="studioModeSwitch" role="group" aria-label="生成模式">
+              <button type="button" class="mode-opt active" data-mode="semi_auto">半自动（手动传视频）</button>
+              <button type="button" class="mode-opt" data-mode="full_auto">全自动（一键出成片）</button>
+            </div>
+          </div>
+          <span class="mode-hint" id="studioModeHint">半自动：自动出分镜、配音和首帧图（不扣视频 API 费），后期手动上传分镜视频后一键合成成片</span>
+        </div>
+
         <!-- Default Mode: AI Brainstorm Bar -->
         <div id="brainstormPanel">
           <div class="brainstorm-bar">
@@ -82,7 +94,7 @@
               <div class="composer-opts">
                 <label class="check-pill">
                   <input type="checkbox" id="chkAutoRun" checked />
-                  <span>确认后自动配音并合成成片</span>
+                  <span id="chkAutoRunLabel">确认后自动生成配音与首帧图</span>
                 </label>
                 <label class="check-pill">
                   <input type="checkbox" id="chkCatScoop" checked />
@@ -107,10 +119,10 @@
             <div class="composer-opts">
               <label class="check-pill">
                 <input type="checkbox" id="chkManualAutoRun" checked />
-                <span>生成后自动配音并合成成片</span>
+                <span id="chkManualAutoRunLabel">创建后自动生成配音与首帧图</span>
               </label>
             </div>
-            <button class="btn btn-primary" id="launchBatchBtn">直接批量生成</button>
+            <button class="btn btn-primary" id="launchBatchBtn">半自动批量生成</button>
           </div>
         </div>
       </div>
@@ -135,11 +147,18 @@
       <div id="sbWorkspace" style="display:none;">
         <div class="editor-bar">
           <div>
-            <h2 id="sbProjectTitle">作品名称</h2>
+            <div style="display:flex; align-items:center; gap:10px; flex-wrap:wrap;">
+              <h2 id="sbProjectTitle">作品名称</h2>
+              <div class="mode-switch mode-switch-sm" id="editorModeSwitch" title="随时切换本项目的生成模式">
+                <button type="button" class="mode-opt" data-mode="semi_auto">半自动·手动传视频</button>
+                <button type="button" class="mode-opt" data-mode="full_auto">全自动·API转视频</button>
+              </div>
+            </div>
             <div class="meta-sub" id="sbProjectMeta"></div>
           </div>
           <div class="editor-actions">
-            <button class="btn btn-ghost" id="apiGenImagesTopBtn">① 批量生首帧图（先审图）</button>
+            <button class="btn btn-ghost" id="apiGenImagesTopBtn">① 批量生首帧图</button>
+            <label class="btn btn-ghost" id="semiUploadVideosTopBtn" for="batchUploadVideosInput" style="cursor:pointer; display:none;">② 批量上传分镜视频</label>
             <button class="btn btn-primary" id="apiGenVideosTopBtn">② 确认转视频并合成</button>
             <button class="btn btn-ghost" id="sbRecomposeBtn">仅合成成片</button>
           </div>
@@ -160,6 +179,9 @@
           <div class="live-log" id="liveLogText"></div>
         </div>
 
+        <!-- Auto SFX Library Match & 1-Time Upload Panel -->
+        <div class="sfx-match-panel" id="sfxMatchPanel" style="display:none;"></div>
+
         <!-- Slim Unified Utility Bar (No Duplicate Image Grid!) -->
         <div class="editor-toolbar">
           <div class="muted" id="gallerySummary">首帧图 0/0 · 视频 0/0（点击下方分镜图可放大，单张不满意点「重画首帧」）</div>
@@ -174,6 +196,7 @@
               批量导入视频
               <input type="file" id="batchUploadVideosInput" accept="video/*" multiple style="display:none;" />
             </label>
+            <button class="btn btn-ghost btn-sm" id="refreshProjectAudioBtn" title="按当前自然音效设置刷新全片音轨（如配置了 MMAudio 会按视频画面精准对轨配真音效）">🔊 刷新自然音效</button>
           </div>
         </div>
 
@@ -285,9 +308,26 @@
         </div>
 
         <div class="panel-card">
-          <div class="mini-head">
-            <span>常用音效（上传真实抖音音效可显著提升质感）</span>
-            <input type="text" id="sfxSearch" class="search-input" placeholder="搜索音效..." />
+          <div class="mini-head" style="gap:10px; flex-wrap:wrap;">
+            <div>
+              <span>我的真实音效库</span>
+              <span class="pill pill-green" id="realSfxCountBadge" style="margin-left:6px;">已就绪 0 条</span>
+              <div class="muted" style="font-size:12px; font-weight:400; margin-top:2px;">
+                支持一次多选批量上传常用音效（如 <code>热油炒菜.mp3</code>、<code>甩拖鞋.mp3</code>、<code>猫咪惨叫.mp3</code>），自动归类入库；写分镜和混音时将优先直接调用你上传的真实音效，无需 API。
+              </div>
+            </div>
+            <div style="display:flex; gap:8px; align-items:center; flex-wrap:wrap;">
+              <label class="btn btn-primary btn-sm" style="cursor:pointer;">
+                📁 批量上传常用音效（可多选）
+                <input type="file" id="batchUploadSfxInput" accept="audio/*" multiple style="display:none;" />
+              </label>
+              <button class="btn btn-ghost btn-sm" id="batchGenSfxBtn" type="button">✨ AI 补充生成</button>
+              <label class="check-pill" style="font-size:12px;">
+                <input type="checkbox" id="sfxOnlyRealChk" />
+                <span>只看已上传</span>
+              </label>
+              <input type="text" id="sfxSearch" class="search-input" placeholder="搜索音效..." />
+            </div>
           </div>
           <div class="audio-grid" id="sfxGrid"></div>
         </div>
@@ -414,15 +454,24 @@
             </label>
           </div>
 
-          <div class="field">
-            <label>当前视频引擎</label>
-            <select id="setVideoProvider">
-              <option value="volc_seedance">Seedance 图生视频 API（推荐最低价 · 支持 2.5 Flash）</option>
-              <option value="dashscope_wanx">阿里百炼 · 通义万相 I2V（无声版 ¥0.15/秒）</option>
-              <option value="kling_api">可灵 Kling I2V API</option>
-              <option value="custom_webhook">本地 ComfyUI / 自定义 Webhook</option>
-              <option value="manual_only">仅手动批量导入视频（零 API 费）</option>
-            </select>
+          <div class="form-row-2">
+            <div class="field">
+              <label>当前视频引擎</label>
+              <select id="setVideoProvider">
+                <option value="volc_seedance">Seedance 图生视频 API（推荐最低价 · 支持 2.5 Flash）</option>
+                <option value="dashscope_wanx">阿里百炼 · 通义万相 I2V（无声版 ¥0.15/秒）</option>
+                <option value="kling_api">可灵 Kling I2V API</option>
+                <option value="custom_webhook">本地 ComfyUI / 自定义 Webhook</option>
+                <option value="manual_only">仅手动批量导入视频（零 API 费）</option>
+              </select>
+            </div>
+            <div class="field">
+              <label>默认生成模式（创作工坊也可随时切换）</label>
+              <select id="setDefaultProductionMode">
+                <option value="semi_auto">半自动（自动出分镜/配音/首帧图，后期手动上传分镜视频）</option>
+                <option value="full_auto">全自动（自动调 API 图生视频并一键合成成片）</option>
+              </select>
+            </div>
           </div>
 
           <div class="provider-group">
@@ -513,12 +562,38 @@
           </div>
         </div>
 
-        <!-- 4. Output & Audio -->
+        <!-- 4. Output & Natural Audio -->
         <div class="panel-card">
           <div class="card-head-row">
-            <h3>4. 配音、混音与成片输出</h3>
+            <h3>4. 配音、自然音效与成片输出</h3>
+            <span class="saved-badge" id="badge-sfx_api_key">未配置音效 API</span>
           </div>
-          <div class="form-row-4">
+          <div class="form-row-3">
+            <div class="field">
+              <label>音效生成引擎（推荐用真实音效或 MMAudio 画面对轨）</label>
+              <select id="setSfxProvider">
+                <option value="custom_only">仅用真实音效（默认 · 彻底屏蔽电子占位音）</option>
+                <option value="fal_mmaudio">fal.ai MMAudio V2（看视频画面对轨配真音效 · $0.001/秒）</option>
+                <option value="elevenlabs">ElevenLabs 电影级真实音效（生成一次永久免费复用）</option>
+                <option value="local_webhook">本地显卡 MMAudio / 自定义音效服务（零 API 费）</option>
+                <option value="none">关闭叠加音效（仅保留视频原声 + 配音 + 真实 BGM）</option>
+                <option value="builtin_synth">旧版内置电子合成占位音（不推荐）</option>
+              </select>
+            </div>
+            <div class="field">
+              <label>音效 API Key（ElevenLabs / fal.ai，留空保持已存）</label>
+              <div class="key-input-row">
+                <input type="password" id="setSfxApiKey" placeholder="填入 ElevenLabs 或 fal.ai Key..." autocomplete="off" />
+                <button class="btn btn-ghost btn-sm" type="button" onclick="clearSavedKey('sfx_api_key')">清除</button>
+              </div>
+            </div>
+            <div class="field">
+              <label>音效服务地址（可选中转或本地 MMAudio URL）</label>
+              <input type="text" id="setSfxApiBaseUrl" placeholder="留空用官方，本地填 http://127.0.0.1:8190/generate" />
+            </div>
+          </div>
+
+          <div class="form-row-4" style="margin-top:8px;">
             <div class="field">
               <label>配音引擎</label>
               <select id="setTtsProvider">
@@ -535,11 +610,22 @@
               <input type="number" step="0.05" id="setSfxVol" />
             </div>
             <div class="field">
-              <label>BGM 音量</label>
-              <input type="number" step="0.02" id="setBgmVol" />
+              <label>BGM / 视频原声音量</label>
+              <div style="display:flex; gap:6px;">
+                <input type="number" step="0.02" id="setBgmVol" title="BGM 音量" placeholder="BGM" />
+                <input type="number" step="0.05" id="setVideoAudioVol" title="保留的视频原声音量" placeholder="原声" />
+              </div>
             </div>
           </div>
-          <div class="composer-opts" style="margin-top:8px;">
+          <div class="composer-opts" style="margin-top:10px;">
+            <label class="check-pill">
+              <input type="checkbox" id="setPreserveVideoAudio" checked />
+              <span>保留上传/生成视频的原声并智能混音（强烈推荐）</span>
+            </label>
+            <label class="check-pill">
+              <input type="checkbox" id="setUseBuiltinSynthBgm" />
+              <span>启用内置电子合成 BGM（默认关闭，仅混真实 MP3）</span>
+            </label>
             <label class="check-pill">
               <input type="checkbox" id="setBurnSubs" />
               <span>自动烧录抖音花字字幕</span>
@@ -581,6 +667,6 @@
     </div>
   </div>
 
-  <script src="/static/app.js?v=3.0"></script>
+  <script src="/static/app.js?v=3.4"></script>
 </body>
 </html>

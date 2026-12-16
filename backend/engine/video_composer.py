@@ -6,6 +6,7 @@ from pathlib import Path
 from typing import List
 
 from backend.config import load_settings
+from backend.engine.audio_engine import video_has_audio_stream
 from backend.models import Shot, VideoProject
 
 
@@ -96,6 +97,9 @@ def _render_single_shot_clip(shot: Shot, project_dir: Path, width: int, height: 
 
     if shot.video_path and Path(shot.video_path).exists():
         # Normalize uploaded or AI-generated video clip to 9:16 1080x1920 30fps
+        settings = load_settings()
+        vid_path = Path(shot.video_path)
+        has_native_audio = settings.preserve_video_audio and video_has_audio_stream(vid_path)
         vf = (
             f"scale={width}:{height}:force_original_aspect_ratio=increase,"
             f"crop={width}:{height},fps={fps},format=yuv420p"
@@ -103,9 +107,33 @@ def _render_single_shot_clip(shot: Shot, project_dir: Path, width: int, height: 
         cmd = [
             "ffmpeg", "-y",
             "-stream_loop", "-1",
-            "-i", str(shot.video_path),
+            "-i", str(vid_path),
         ]
-        if audio_path and audio_path.exists():
+        if has_native_audio and audio_path and audio_path.exists():
+            # Preserve the video's realistic native audio and blend cleanly with voiceover / SFX / BGM!
+            has_voice = bool(shot.voice_path and Path(shot.voice_path).exists())
+            native_vol = max(0.05, float(settings.video_audio_volume)) * (0.68 if has_voice else 1.0)
+            fade_st = max(0.12, dur - 0.08)
+            afilter = (
+                f"[0:a]aformat=sample_rates=48000:channel_layouts=stereo,"
+                f"highpass=f=45,volume={native_vol:.3f},"
+                f"afade=t=in:st=0:d=0.06,afade=t=out:st={fade_st:.2f}:d=0.08[va];"
+                f"[1:a]aformat=sample_rates=48000:channel_layouts=stereo[ma];"
+                f"[va][ma]amix=inputs=2:duration=longest:dropout_transition=0:normalize=0,"
+                f"alimiter=limit=0.93:attack=5:release=50,atrim=duration={dur:.2f}[outa]"
+            )
+            cmd.extend(["-i", str(audio_path), "-filter_complex", afilter, "-map", "0:v:0", "-map", "[outa]"])
+        elif has_native_audio:
+            native_vol = max(0.05, float(settings.video_audio_volume))
+            fade_st = max(0.12, dur - 0.08)
+            afilter = (
+                f"[0:a]aformat=sample_rates=48000:channel_layouts=stereo,"
+                f"highpass=f=45,volume={native_vol:.3f},"
+                f"afade=t=in:st=0:d=0.06,afade=t=out:st={fade_st:.2f}:d=0.08,"
+                f"alimiter=limit=0.93,atrim=duration={dur:.2f}[outa]"
+            )
+            cmd.extend(["-filter_complex", afilter, "-map", "0:v:0", "-map", "[outa]"])
+        elif audio_path and audio_path.exists():
             cmd.extend(["-i", str(audio_path), "-map", "0:v:0", "-map", "1:a:0"])
         else:
             cmd.extend(["-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo", "-map", "0:v:0", "-map", "1:a:0"])

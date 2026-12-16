@@ -9,6 +9,12 @@ from typing import Any, Dict, List, Optional
 from openai import AsyncOpenAI
 
 from backend.config import load_settings
+from backend.engine.sfx_library import (
+    analyze_project_sfx_match,
+    list_real_bgm_for_prompt,
+    list_real_sfx_for_prompt,
+    match_sfx_tag_smart,
+)
 from backend.engine.style_learner import BUILTIN_STYLE_ID, load_style
 from backend.engine.viral_dna import (
     CHASE_BEATS,
@@ -21,6 +27,30 @@ from backend.engine.viral_dna import (
     load_ip_bible,
 )
 from backend.models import IdeaItem, Shot, VideoProject
+
+
+def _apply_sfx_library_matching(shots: List[Shot]) -> str:
+    """Normalize every shot's sfx_tags against the local SFX library and return a human-readable match summary."""
+    for s in shots:
+        cleaned: List[str] = []
+        seen = set()
+        for raw_t in s.sfx_tags or []:
+            tag = match_sfx_tag_smart(raw_t)
+            if tag and tag not in seen:
+                seen.add(tag)
+                cleaned.append(tag)
+        s.sfx_tags = cleaned
+
+    report = analyze_project_sfx_match(shots)
+    hit = report["matched_count"]
+    miss = report["missing_count"]
+    if miss == 0 and hit > 0:
+        return f"✓ 音效库自动匹配完成：本片全部 {hit} 种音效均已命中本地音效库，直接免 API 复用"
+    if miss > 0:
+        names = "、".join(m["name"] for m in report["missing"][:5])
+        more = f"等 {miss} 种" if miss > 5 else ""
+        return f"音效库自动匹配：已命中 {hit} 种，另有 {miss} 种未找到（{names}{more}），上传一次后即可永久复用"
+    return "本片暂无音效标签"
 
 
 def _to_static_first_frame(action_zh: str) -> str:
@@ -521,6 +551,8 @@ def generate_storyboard_builtin(
         f"#胖橘夫妇 #会做饭的猫 #AI猫咪剧情 #萌宠短剧 #农村美食 #{dish}"
     )
 
+    sfx_match_log = _apply_sfx_library_matching(shots)
+
     return VideoProject(
         project_id=project_id,
         title=final_title,
@@ -538,7 +570,10 @@ def generate_storyboard_builtin(
         shots=shots,
         status="draft",
         current_step="分镜脚本已生成",
-        logs=[f"已按确认创意（风格：{style_prof.name}）生成 {len(shots)} 镜分镜脚本（预计总时长 {total_dur}s）"],
+        logs=[
+            f"已按确认创意（风格：{style_prof.name}）生成 {len(shots)} 镜分镜脚本（预计总时长 {total_dur}s）",
+            sfx_match_log,
+        ],
     )
 
 
@@ -576,6 +611,35 @@ async def generate_storyboard_with_llm(
         for c in bible.get("characters", [])
     )
 
+    default_tags_str = '["firecracker_boom","explosion_smoke","slap_hit","heavy_bonk","cat_scream","cat_hiss_angry","cat_meow_sad","cat_purr_happy","evil_laugh","aiyounima_laugh","dog_bark_chase","rooster_crow","goose_honk","knife_chop","sizzle_cook","wok_clank","pour_liquid","steam_hiss","soup_bubble","wooden_lid_thud","water_splash","bee_buzz","hairdryer_blow","sax_awkward","dramatic_cry","clink_bowls","fart_flame","plate_crash","whoosh","whistle_up","whistle_fall","scoop_sand","water_rinse","fire_crackle","awkward_silence"]'
+    real_sfx = list_real_sfx_for_prompt()
+    if real_sfx:
+        sfx_lines = "\n   ".join(
+            f"- {it['tag']}：{it['name']}（{'环境铺底' if it['role'] == 'ambient' else '动作踩点'}）"
+            for it in real_sfx
+        )
+        sfx_instruction = (
+            f"6. `sfx_tags` 为每镜选 1-3 个最贴合画面的音效标签：\n"
+            f"   【优先复用以下用户已上传的真实音效库（只要贴合画面优先选这些 tag）】：\n"
+            f"   {sfx_lines}\n"
+            f"   如果某个镜头需要以上已上传库里没有的特定声音，可从标准标签补充：{default_tags_str}（系统会自动提示用户补传一次并永久复用）。"
+        )
+    else:
+        sfx_instruction = (
+            f"6. `sfx_tags` 从以下标准音效标签中选择 1-3 个最贴合画面的：\n"
+            f"   {default_tags_str}"
+        )
+
+    real_bgm = list_real_bgm_for_prompt()
+    if real_bgm:
+        bgm_have = "、".join(f"{b['mood']}({b['name']})" for b in real_bgm)
+        bgm_instruction = (
+            f'7. `bgm_mood` 只能从 ["chase","comedy","asmr_cook","awkward","dramatic_cry","fashion_runway","none"] 选择，'
+            f'并**优先选用用户已上传真实音频的档位**：{bgm_have}。'
+        )
+    else:
+        bgm_instruction = '7. `bgm_mood` 只能从 ["chase","comedy","asmr_cook","awkward","dramatic_cry","fashion_runway","none"] 选择。'
+
     sys_prompt = f"""你是抖音/快手千万粉『AI萌宠田园做饭短剧（胖橘夫妇宇宙）』金牌编剧兼AI分镜导演。
 请严格遵循以下经过百万爆款验证的5幕公式创作一个全新爆笑剧本并输出严格JSON（不要Markdown代码块以外的任何废话）：
 
@@ -597,9 +661,8 @@ async def generate_storyboard_with_llm(
    - Act 5 (最后2镜): 神反转结局 + 标志性情绪彩蛋（如被抢饭/再烧房后喝「猫台」抱头痛哭，或倒半罐盐后雨中看电视走秀干饭，或摔地上蹲地炫饭）。
 4. 必须自然植入彩蛋道具：{'不锈钢猫砂铲当锅铲、' if include_cat_litter_scoop else ''}{'棕色「猫台」酒坛/白酒瓶、' if include_maotai_prop else ''}农村柴火土灶。
 5. 声音采用哑剧+极简短句模式：大部分镜头 `dialogue` 留空（纯写实Foley+搞笑音效），全片只保留 4-6 句 1-6 字的极短爆发台词（如“有完没完？”“快点！”“点火！”“快救我！”“上！”），并搭配 `subtitle_text`（2-6字花字）。
-6. `sfx_tags` 从以下标签中选择 1-3 个：
-   ["firecracker_boom","explosion_smoke","slap_hit","heavy_bonk","cat_scream","cat_hiss_angry","cat_meow_sad","cat_purr_happy","evil_laugh","aiyounima_laugh","dog_bark_chase","rooster_crow","goose_honk","knife_chop","sizzle_cook","wok_clank","pour_liquid","steam_hiss","soup_bubble","wooden_lid_thud","water_splash","bee_buzz","hairdryer_blow","sax_awkward","dramatic_cry","clink_bowls","fart_flame","plate_crash","whoosh","whistle_up","whistle_fall","scoop_sand","water_rinse"]
-7. `bgm_mood` 只能从 ["chase","comedy","asmr_cook","awkward","dramatic_cry","fashion_runway","none"] 选择。
+{sfx_instruction}
+{bgm_instruction}
 
 输出 JSON 结构：
 {{
@@ -708,6 +771,7 @@ async def generate_storyboard_with_llm(
         total_dur = round(sum(s.duration_sec for s in shots), 1)
         for s in shots:
             s.use_ai_video = s.shot_id in (1, 2, 3, 6, 7, 9, len(shots) - 1, len(shots))
+        sfx_match_log = _apply_sfx_library_matching(shots)
         return VideoProject(
             project_id=project_id,
             title=str(data.get("title", f"胖橘夫妇做{dish}")),
@@ -725,7 +789,10 @@ async def generate_storyboard_with_llm(
             shots=shots,
             status="draft",
             current_step=f"LLM({settings.llm_model}) 分镜已生成",
-            logs=[f"已调用 {settings.llm_model}（风格：{style_prof.name}）生成 {len(shots)} 镜分镜脚本"],
+            logs=[
+                f"已调用 {settings.llm_model}（风格：{style_prof.name}）生成 {len(shots)} 镜分镜脚本",
+                sfx_match_log,
+            ],
         )
     except Exception as exc:
         fallback = generate_storyboard_builtin(

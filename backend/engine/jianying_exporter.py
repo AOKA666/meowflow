@@ -123,6 +123,7 @@ def export_jianying_draft(project: VideoProject, project_dir: Path) -> Path:
 
     video_segments: List[Dict[str, Any]] = []
     audio_segments: List[Dict[str, Any]] = []
+    foley_segments: List[Dict[str, Any]] = []
     text_segments: List[Dict[str, Any]] = []
 
     cursor_us = 0  # JianYing uses microseconds
@@ -175,6 +176,26 @@ def export_jianying_draft(project: VideoProject, project_dir: Path) -> Path:
                 "volume": 1.2,
             })
 
+        # Separate Foley audio track (if AI frame-synced Foley exists)
+        if shot.foley_audio_path and Path(shot.foley_audio_path).exists():
+            f_dst = res_dir / f"foley_{shot.shot_id:02d}{Path(shot.foley_audio_path).suffix}"
+            shutil.copy2(shot.foley_audio_path, f_dst)
+            f_id = _uid()
+            audio_materials.append({
+                "id": f_id,
+                "type": "extract_music",
+                "path": str(f_dst.resolve()),
+                "name": f_dst.name,
+                "duration": dur_us,
+            })
+            foley_segments.append({
+                "id": _uid(),
+                "material_id": f_id,
+                "source_timerange": {"start": 0, "duration": dur_us},
+                "target_timerange": {"start": cursor_us, "duration": dur_us},
+                "volume": 0.9,
+            })
+
         # Pop-up Douyin text track
         if (shot.subtitle_text or "").strip() and shot.subtitle_style != "none":
             t_id = _uid()
@@ -217,6 +238,7 @@ def export_jianying_draft(project: VideoProject, project_dir: Path) -> Path:
         "tracks": [
             {"id": _uid(), "type": "video", "segments": video_segments},
             {"id": _uid(), "type": "audio", "segments": audio_segments},
+            *([{"id": _uid(), "type": "audio", "segments": foley_segments}] if foley_segments else []),
             {"id": _uid(), "type": "text", "segments": text_segments},
         ],
     }
