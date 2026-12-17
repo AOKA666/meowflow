@@ -137,7 +137,7 @@ class IdeaItem(BaseModel):
 
 
 class BrainstormRequest(BaseModel):
-    count: int = Field(default=5, ge=1, le=10)
+    count: int = Field(default=3, ge=1, le=3)
     topic_hint: str = ""
     style_id: str = "builtin_orange_cat_cooking"
     exclude_dishes: List[str] = Field(default_factory=list)
@@ -262,5 +262,6 @@ class AppSettings(BaseModel):
     upscale_low_res: bool = True
     burn_subtitles: bool = True
     auto_export_jianying: bool = True
+    jianying_drafts_dir: str = ""
     max_concurrent_jobs: int = 2
     last_saved_at: str = ""

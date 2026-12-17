@@ -68,6 +68,24 @@ def delete_project(project_id: str) -> bool:
     return False
 
 
+def recover_interrupted_projects() -> int:
+    """Reset any zombie projects left in active states after a server reload/restart."""
+    active_states = {"queued", "scripting", "voicing", "visualizing", "composing"}
+    recovered = 0
+    for proj in list_projects():
+        if proj.status in active_states:
+            proj.status = "draft"
+            proj.current_step = "上次任务因服务重启中断，点「生成首帧与配音」可从断点继续"
+            for s in proj.shots:
+                if s.status == "generating":
+                    s.status = "ready" if (s.video_path or s.image_path) else "pending"
+            ts = datetime.now().strftime("%H:%M:%S")
+            proj.logs.append(f"[{ts}] 检测到服务重启前有未完成后台任务，已自动解除卡死状态（已有音频/图片会保留，点继续即可断点续跑）")
+            save_project(proj)
+            recovered += 1
+    return recovered
+
+
 def _log(project: VideoProject, msg: str, step: Optional[str] = None, progress: Optional[int] = None) -> None:
     ts = datetime.now().strftime("%H:%M:%S")
     project.logs.append(f"[{ts}] {msg}")
@@ -276,6 +294,12 @@ async def run_stage_images(project_id: str, force: bool = False, chain_videos: b
         if missing_audio:
             _log(project, "同步生成配音与自然音效...", "正在生成配音与音效", 12 if chain_videos else 15)
             await generate_project_audio(project, pdir)
+        _log(
+            project,
+            f"配音与音效已就绪，开始调用 {img_model_label} 生成 {total} 张首帧图...",
+            f"正在用 {img_model_label} 生成首帧图 0 / {total}",
+            15 if chain_videos else 18,
+        )
 
         completed = 0
         sem = asyncio.Semaphore(2)

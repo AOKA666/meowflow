@@ -48,10 +48,16 @@ from backend.engine.free_sfx_store import (
 )
 from backend.engine.idea_generator import brainstorm_ideas
 from backend.engine.jianying_exporter import (
+    build_happywan_prompt_from_idea,
+    build_happywan_prompt_text,
     build_image_prompts_text,
     build_video_prompts_text,
+    detect_jianying_drafts_dir,
     export_prompt_pack,
+    list_jianying_drafts,
+    push_project_to_jianying,
 )
+from backend.mcp.jianying_mcp import build_mcp_client_config
 from backend.engine.pipeline import (
     create_batch_projects,
     delete_project,
@@ -59,6 +65,7 @@ from backend.engine.pipeline import (
     load_project,
     project_dir_for,
     recompose_project_video,
+    recover_interrupted_projects,
     regenerate_single_shot,
     run_stage_images,
     run_stage_videos,
@@ -89,7 +96,7 @@ from backend.engine.style_learner import (
 )
 from backend.engine.viral_dna import PRESET_DISHES, load_ip_bible
 from backend.engine.visual_engine import generate_character_portrait, list_relay_models
-from backend.models import AppSettings, BatchCreateRequest, BrainstormRequest
+from backend.models import AppSettings, BatchCreateRequest, BrainstormRequest, IdeaItem
 
 app = FastAPI(title="MewFlows · AI萌宠短剧创作工坊", version="2.0.0")
 
@@ -116,6 +123,7 @@ async def _startup() -> None:
     ensure_builtin_style()
     load_settings()
     load_ip_bible()
+    recover_interrupted_projects()
 
 
 # ---------------- Presets & Silent Style Library ----------------
@@ -136,6 +144,18 @@ async def api_brainstorm_ideas(req: BrainstormRequest) -> Dict[str, Any]:
         exclude_dishes=excludes,
     )
     return {"ok": True, "ideas": [i.model_dump() for i in ideas]}
+
+
+class IdeaHappyWanReq(BaseModel):
+    idea: IdeaItem
+    mode: str = "45s"
+
+
+@app.post("/api/ideas/happywan-prompt")
+async def api_idea_happywan_prompt(req: IdeaHappyWanReq) -> Dict[str, Any]:
+    mode = "15s" if req.mode == "15s" else "45s"
+    prompt = build_happywan_prompt_from_idea(req.idea, mode=mode)
+    return {"ok": True, "mode": mode, "prompt": prompt}
 
 
 @app.get("/api/styles")
@@ -1002,6 +1022,55 @@ async def api_get_video_prompts(project_id: str):
     if not proj:
         raise HTTPException(404, "项目不存在")
     return PlainTextResponse(build_video_prompts_text(proj))
+
+
+@app.get("/api/projects/{project_id}/prompts/happywan")
+async def api_get_happywan_prompt(project_id: str, mode: str = "45s"):
+    proj = load_project(project_id)
+    if not proj:
+        raise HTTPException(404, "项目不存在")
+    norm_mode = "15s" if mode == "15s" else "45s"
+    return PlainTextResponse(build_happywan_prompt_text(proj, mode=norm_mode))
+
+
+@app.get("/api/jianying/status")
+async def api_jianying_status() -> Dict[str, Any]:
+    root = detect_jianying_drafts_dir()
+    drafts = list_jianying_drafts(root) if root else []
+    return {
+        "ok": True,
+        "mcp_installed": True,
+        "drafts_dir": str(root.resolve()) if root else "",
+        "draft_count": len(drafts),
+        "recent_drafts": drafts[:10],
+        "mcp_config": build_mcp_client_config(),
+    }
+
+
+class PushJianyingReq(BaseModel):
+    draft_name: Optional[str] = None
+    drafts_dir: Optional[str] = None
+    clean_mode: bool = True
+    include_sfx_markers: bool = True
+
+
+@app.post("/api/projects/{project_id}/push-jianying")
+async def api_push_project_to_jianying(project_id: str, req: Optional[PushJianyingReq] = None) -> Dict[str, Any]:
+    proj = load_project(project_id)
+    if not proj:
+        raise HTTPException(404, "项目不存在")
+    pdir = project_dir_for(project_id)
+    res = push_project_to_jianying(
+        project=proj,
+        project_dir=pdir,
+        draft_name=(req.draft_name if req else None),
+        override_drafts_dir=(req.drafts_dir if req else None),
+        clean_mode=(req.clean_mode if req else True),
+        include_sfx_markers=(req.include_sfx_markers if req else True),
+    )
+    save_project(proj)
+    res["project"] = _project_payload(proj)
+    return res
 
 
 @app.post("/api/projects/{project_id}/generate-images")

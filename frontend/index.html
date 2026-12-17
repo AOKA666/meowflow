@@ -40,9 +40,8 @@
           <div class="composer-controls-inline">
             <select id="batchStyleSelect" class="select-sm" title="选择创作风格模板"></select>
             <select id="ideaCountSelect" class="select-sm" title="一次想几条创意">
-              <option value="3">想 3 条创意</option>
-              <option value="5" selected>想 5 条创意</option>
-              <option value="8">想 8 条创意</option>
+              <option value="1">想 1 条创意</option>
+              <option value="3" selected>想 3 条创意</option>
             </select>
             <select id="batchPacingMode" class="select-sm" title="选择成片分镜节奏模式">
               <option value="benchmark_10_15s" selected>对标长段：7段×10-15秒多镜头（推荐）</option>
@@ -182,13 +181,16 @@
           <div class="live-log" id="liveLogText"></div>
         </div>
 
-        <!-- Auto SFX Library Match & 1-Time Upload Panel -->
-        <div class="sfx-match-panel" id="sfxMatchPanel" style="display:none;"></div>
+        <!-- Auto SFX Library Match Panel (hidden in Golden-Split JianYing mode to keep UI clean) -->
+        <div class="sfx-match-panel" id="sfxMatchPanel" style="display:none !important;"></div>
 
         <!-- Slim Unified Utility Bar (No Duplicate Image Grid!) -->
         <div class="editor-toolbar">
           <div class="muted" id="gallerySummary">首帧图 0/0 · 视频 0/0（点击下方分镜图可放大，单张不满意点「重画首帧」）</div>
           <div class="stage-btns">
+            <button class="btn btn-primary btn-sm" id="copyHappywan45Btn" title="一键复制完整 45 秒多镜头时间戳+原生声音剧本，去 HappyWan 上传图1胖橘+图2银渐层直接粘贴生成">📋 复制 HappyWan(45s)</button>
+            <button class="btn btn-ghost btn-sm" id="copyHappywan15Btn" title="一键复制 15 秒低成本试测版 HappyWan 提示词（含开场+烹饪+结局）">HappyWan 15s试测</button>
+            <button class="btn btn-primary btn-sm" id="pushJianyingBtn" title="黄金分工：将画面+原生声+花字+补音效打点提示轨直推本机剪映草稿箱，进剪映2分钟配热梗音效出片">✂️ 推送到剪映</button>
             <button class="btn btn-ghost btn-sm" id="copyImagePromptsBtn">复制生图 Prompt</button>
             <label class="btn btn-ghost btn-sm" style="cursor:pointer;">
               批量导入图片
@@ -199,7 +201,7 @@
               批量导入视频
               <input type="file" id="batchUploadVideosInput" accept="video/*" multiple style="display:none;" />
             </label>
-            <button class="btn btn-ghost btn-sm" id="refreshProjectAudioBtn" title="按当前自然音效设置刷新全片音轨（如配置了 MMAudio 会按视频画面精准对轨配真音效）">🔊 刷新自然音效</button>
+            <button class="btn btn-ghost btn-sm" id="refreshProjectAudioBtn" style="display:none;">🔊 刷新自然音效</button>
           </div>
         </div>
 
@@ -712,6 +714,25 @@
             </label>
           </div>
         </div>
+
+        <div class="set-card" style="grid-column:1/-1;">
+          <div class="set-card-head">
+            <h3>4. 剪映专业版 & 剪映 MCP 集成</h3>
+            <span class="save-badge ok" id="badge-jianying-mcp">✓ 剪映 MCP 已安装</span>
+          </div>
+          <div class="field-row-2">
+            <div class="field">
+              <label>本机剪映草稿目录（留空则自动识别，如 D:\JianyingPro Drafts）</label>
+              <input type="text" id="setJianyingDraftsDir" placeholder="自动检测本机 JianyingPro Drafts 目录" />
+            </div>
+            <div class="field" style="display:flex; flex-direction:column; justify-content:flex-end;">
+              <div style="display:flex; gap:8px; align-items:center; flex-wrap:wrap;">
+                <button type="button" class="btn btn-ghost btn-sm" id="copyJianyingMcpBtn">📋 复制剪映 MCP 客户端配置</button>
+                <span class="muted" id="jianyingDetectedHint" style="font-size:12px;">检测中...</span>
+              </div>
+            </div>
+          </div>
+        </div>
       </div>
     </section>
   </main>
@@ -759,6 +780,6 @@
     </div>
   </div>
 
-  <script src="/static/app.js?v=3.6"></script>
+  <script src="/static/app.js?v=4.0"></script>
 </body>
 </html>

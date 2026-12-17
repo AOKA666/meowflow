@@ -51,6 +51,22 @@ function escapeAttr(str) {
   return escapeHtml(str).replace(/"/g, "&quot;");
 }
 
+async function copyTextSafe(text) {
+  if (navigator.clipboard && window.isSecureContext) {
+    await navigator.clipboard.writeText(text);
+    return;
+  }
+  const ta = document.createElement("textarea");
+  ta.value = text;
+  ta.style.position = "fixed";
+  ta.style.opacity = "0";
+  document.body.appendChild(ta);
+  ta.focus();
+  ta.select();
+  document.execCommand("copy");
+  document.body.removeChild(ta);
+}
+
 function projectMediaUrl(absPath, projectId, cacheKey = "") {
   if (!absPath) return "";
   const norm = absPath.replace(/\\/g, "/");
@@ -372,14 +388,8 @@ function renderProjectsGrid() {
       const modeBadge = isSemi
         ? `<span class="pill pill-green" title="半自动：出配音与首帧图，后期手动上传分镜视频">半自动</span>`
         : `<span class="pill pill-blue" title="全自动：自动调API转视频并合成成片">全自动</span>`;
-      const missSfx = Number(p.sfx_match?.missing_count || 0);
-      const hitSfx = Number(p.sfx_match?.matched_count || 0);
-      const sfxBadge =
-        missSfx > 0
-          ? `<span class="pill pill-orange" style="cursor:pointer;" onclick="openEditor('${p.project_id}')" title="有 ${missSfx} 个分镜音效未在本地音效库匹配到，点击去上传一次即可永久复用">缺 ${missSfx} 音效</span>`
-          : hitSfx > 0
-            ? `<span class="pill pill-green" title="全部 ${hitSfx} 种音效已自动命中本地真实音效库">✓ 音效齐全</span>`
-            : "";
+      // Golden-Split mode: SFX/BGM are handled natively in JianYing Pro, so no noisy missing-SFX badges here!
+      const sfxBadge = "";
       const pacingMap = {
         benchmark_10_15s: "10-15s长段",
         happywan_45s: "HappyWan 45s",
@@ -412,6 +422,8 @@ function renderProjectsGrid() {
         <div class="proj-foot">
           <div class="proj-foot-left">
             <button class="btn btn-ghost btn-sm" onclick="openEditor('${p.project_id}')">分镜剪辑</button>
+            <button class="btn btn-ghost btn-sm" onclick="copyProjectHappywan('${p.project_id}', '45s')" title="一键复制完整 HappyWan 45s 提示词">HappyWan词</button>
+            <button class="btn btn-ghost btn-sm" onclick="pushProjectToJianyingCard('${p.project_id}', this)" title="一键推送纯净工作稿到本机剪映草稿箱">✂️ 推剪映</button>
             ${
               done && videoUrl
                 ? `<button class="btn btn-primary btn-sm" onclick="openVideoModal('${escapeAttr(p.title)}', '${videoUrl}')">播放成片</button>`
@@ -486,7 +498,7 @@ async function runBrainstorm() {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
-        count: parseInt($("ideaCountSelect").value, 10) || 5,
+        count: parseInt($("ideaCountSelect").value, 10) || 3,
         topic_hint: $("topicHintInput").value.trim(),
         style_id: $("batchStyleSelect").value || "builtin_orange_cat_cooking",
         exclude_dishes: exclude,
@@ -529,6 +541,8 @@ function renderIdeasList() {
           <input type="checkbox" class="idea-check" ${it.selected ? "checked" : ""} onchange="toggleIdea(${idx}, this.checked)" />
           <input type="text" class="idea-dish-input" value="${escapeAttr(it.dish)}" placeholder="菜品/主题" oninput="editIdea(${idx}, 'dish', this.value)" />
           <input type="text" class="idea-title-input" value="${escapeAttr(it.title)}" placeholder="吸睛标题" oninput="editIdea(${idx}, 'title', this.value)" />
+          <button type="button" class="btn btn-ghost btn-sm" onclick="copyIdeaHappywan(${idx}, '45s')" title="一键复制完整 45s HappyWan 剧本，直接去 HappyWan 粘贴生成">📋 HappyWan</button>
+          <button type="button" class="btn btn-ghost btn-sm" onclick="copyIdeaHappywan(${idx}, '15s')" title="复制 15s 低成本试测版 HappyWan 提示词">15s</button>
           <button type="button" class="btn btn-danger-text btn-sm" onclick="removeIdea(${idx})" title="移除">移除</button>
         </div>
         <div class="idea-punchline-row">
@@ -575,6 +589,54 @@ window.editIdea = (idx, field, val) => {
 window.removeIdea = (idx) => {
   state.ideas.splice(idx, 1);
   renderIdeasList();
+};
+
+window.copyIdeaHappywan = async (idx, mode = "45s") => {
+  const it = state.ideas[idx];
+  if (!it) return;
+  try {
+    const res = await api("/api/ideas/happywan-prompt", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ idea: it, mode }),
+    });
+    await copyTextSafe(res.prompt || "");
+    showToast(`✓ 已复制【${it.dish || "该创意"}】HappyWan ${mode} 完整提示词！去 HappyWan 上传图1胖橘+图2银渐层即可直出`);
+  } catch (e) {
+    showToast(`复制失败：${e.message}`);
+  }
+};
+
+window.copyProjectHappywan = async (pid, mode = "45s") => {
+  try {
+    const txt = await api(`/api/projects/${pid}/prompts/happywan?mode=${encodeURIComponent(mode)}`);
+    await copyTextSafe(txt);
+    showToast(`✓ 已复制完整 HappyWan ${mode} 提示词！去 HappyWan 上传图1胖橘+图2银渐层直接粘贴生成`);
+  } catch (e) {
+    showToast(`复制失败：${e.message}`);
+  }
+};
+
+window.pushProjectToJianyingCard = async (pid, btn) => {
+  if (btn) {
+    btn.disabled = true;
+    btn.textContent = "推送中...";
+  }
+  try {
+    const res = await api(`/api/projects/${pid}/push-jianying`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ clean_mode: true, include_sfx_markers: true }),
+    });
+    showToast(`✓ ${res.message || "已推送到本机剪映草稿箱！"}`);
+  } catch (e) {
+    showToast(`推送剪映失败：${e.message}`);
+  } finally {
+    if (btn) {
+      btn.disabled = false;
+      btn.textContent = "✂️ 推剪映";
+    }
+  }
 };
 
 $("brainstormBtn").addEventListener("click", runBrainstorm);
@@ -633,11 +695,10 @@ $("confirmBatchBtn").addEventListener("click", async () => {
     // Clear confirmed ideas after launching so workspace stays super clean
     state.ideas = [];
     renderIdeasList();
-    const missTip = res.total_missing_sfx > 0 ? `（提示：有 ${res.total_missing_sfx} 个分镜音效待上传，进「分镜剪辑」补传一次即可永久复用）` : "";
     showToast(
-      (state.productionMode === "semi_auto"
-        ? `✓ 已启动 ${res.count} 条半自动任务`
-        : `✓ 已启动 ${res.count} 条全自动任务`) + missTip
+      state.productionMode === "semi_auto"
+        ? `✓ 已启动 ${res.count} 条半自动任务（出首帧图与配音，完成后可一键推剪映）`
+        : `✓ 已启动 ${res.count} 条全自动任务`
     );
     await loadProjects();
   } catch (e) {
@@ -677,11 +738,10 @@ $("launchBatchBtn").addEventListener("click", async () => {
     });
     $("batchDishesInput").value = "";
     document.querySelectorAll(".chip.active").forEach((c) => c.classList.remove("active"));
-    const missTip = res.total_missing_sfx > 0 ? `（提示：有 ${res.total_missing_sfx} 个分镜音效待补传，进分镜页传一次永久复用）` : "";
     showToast(
-      (state.productionMode === "semi_auto"
-        ? `已创建 ${res.count} 条半自动任务`
-        : `已创建 ${res.count} 条全自动视频任务`) + missTip
+      state.productionMode === "semi_auto"
+        ? `已创建 ${res.count} 条半自动任务（完成后可一键推剪映）`
+        : `已创建 ${res.count} 条全自动视频任务`
     );
     await loadProjects();
   } catch (e) {
@@ -1188,7 +1248,7 @@ function renderEditor(proj) {
             ${cuesPreviewHtml}
           </details>
 
-          <div class="shot-sfx-bar">${buildShotSfxChipsHtml(proj, s.shot_id)}</div>
+          <div class="shot-sfx-bar" style="display:none;"></div>
 
           <div class="shot-foot">
             <label class="check-pill" style="font-size:12px;">
@@ -1265,6 +1325,44 @@ window.uploadShotMedia = async (pid, shotId, inputEl) => {
 };
 
 // Two-Stage Editor Toolbar Handlers
+async function copyEditorHappywan(mode) {
+  if (!state.currentProjectId) return;
+  try {
+    await saveAllShotsSilent(state.currentProjectId);
+    const txt = await api(`/api/projects/${state.currentProjectId}/prompts/happywan?mode=${encodeURIComponent(mode)}`);
+    await copyTextSafe(txt);
+    showToast(`✓ 已同步最新修改并复制 HappyWan ${mode} 完整提示词（上传图1胖橘 + 图2银渐层即可直出）`);
+  } catch (e) {
+    showToast(`复制失败：${e.message}`);
+  }
+}
+
+$("copyHappywan45Btn")?.addEventListener("click", () => copyEditorHappywan("45s"));
+$("copyHappywan15Btn")?.addEventListener("click", () => copyEditorHappywan("15s"));
+
+$("pushJianyingBtn")?.addEventListener("click", async () => {
+  if (!state.currentProjectId) return;
+  const btn = $("pushJianyingBtn");
+  const prev = btn.textContent;
+  btn.disabled = true;
+  btn.textContent = "推送剪映中...";
+  try {
+    await saveAllShotsSilent(state.currentProjectId);
+    const res = await api(`/api/projects/${state.currentProjectId}/push-jianying`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({}),
+    });
+    if (res.project) patchEditorLive(res.project);
+    showToast(`✓ ${res.message || "已推送到本机剪映草稿箱！"}`);
+  } catch (e) {
+    showToast(`推送剪映失败：${e.message}`);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = prev;
+  }
+});
+
 $("copyImagePromptsBtn").addEventListener("click", async () => {
   if (!state.currentProjectId) return;
   try {
@@ -1956,6 +2054,7 @@ function applySettingsUI(s) {
   if ($("setUpscaleLowRes")) $("setUpscaleLowRes").checked = s.upscale_low_res !== false;
   $("setBurnSubs").checked = Boolean(s.burn_subtitles);
   $("setExportJianying").checked = Boolean(s.auto_export_jianying);
+  if ($("setJianyingDraftsDir")) $("setJianyingDraftsDir").value = s.jianying_drafts_dir || "";
 
   const st = s.saved_status || {};
   const keyMap = [
@@ -2010,9 +2109,44 @@ function applySettingsUI(s) {
   $("engineStatusText").textContent = `${imgNames[s.image_provider] || s.image_provider} + ${vidNames[s.video_provider] || s.video_provider}`;
 }
 
+async function loadJianyingStatus() {
+  try {
+    const info = await api("/api/jianying/status");
+    state.jianyingStatus = info;
+    const badge = $("badge-jianying-mcp");
+    const hint = $("jianyingDetectedHint");
+    const inp = $("setJianyingDraftsDir");
+    if (badge) {
+      badge.textContent = info.drafts_dir
+        ? `✓ 剪映 MCP 已就绪 · 已有 ${info.draft_count} 个草稿`
+        : "剪映 MCP 已安装（待填草稿目录）";
+      badge.classList.toggle("ok", Boolean(info.drafts_dir));
+    }
+    if (hint) {
+      hint.textContent = info.drafts_dir
+        ? `当前目录：${info.drafts_dir}`
+        : "未自动检测到剪映草稿目录，请在左侧手动填写";
+    }
+    if (inp && !inp.value && info.drafts_dir) {
+      inp.placeholder = `已自动识别：${info.drafts_dir}`;
+    }
+  } catch (_) {}
+}
+
+$("copyJianyingMcpBtn")?.addEventListener("click", async () => {
+  try {
+    const info = state.jianyingStatus || (await api("/api/jianying/status"));
+    await copyTextSafe(JSON.stringify(info.mcp_config, null, 2));
+    showToast("✓ 已复制剪映 MCP 配置 JSON（可粘贴到 Cursor / Claude Desktop / Antigravity）");
+  } catch (e) {
+    showToast(`复制失败：${e.message}`);
+  }
+});
+
 async function loadSettings() {
   const s = await api("/api/settings");
   applySettingsUI(s);
+  loadJianyingStatus();
 }
 
 async function saveSettings(clearKeys = []) {
@@ -2082,6 +2216,7 @@ async function saveSettings(clearKeys = []) {
         upscale_low_res: $("setUpscaleLowRes") ? $("setUpscaleLowRes").checked : true,
         burn_subtitles: $("setBurnSubs").checked,
         auto_export_jianying: $("setExportJianying").checked,
+        jianying_drafts_dir: $("setJianyingDraftsDir")?.value.trim() || "",
       },
     };
     const updated = await api("/api/settings", {
