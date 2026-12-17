@@ -11,7 +11,9 @@ data/ip_bible.json
 # Auto-generated / local audio & character portrait media
 assets/sfx/
 assets/bgm/
-assets/characters/
+assets/characters/*
+!assets/characters/silver_cat.png
+!assets/characters/orange_cat.png
 assets/tts_preview.mp3
 assets/.real_audio_manifest.json
 assets/.custom_sfx_catalog.json

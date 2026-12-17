@@ -14,9 +14,15 @@ def list_characters() -> List[CharacterProfile]:
     chars: List[CharacterProfile] = []
     for raw in bible.get("characters", []):
         c = CharacterProfile(**raw)
-        # Verify reference image still exists on disk
+        # Verify reference image still exists on disk; auto-fallback to bundled assets/characters/<id>.(png|jpg|webp)
         if c.reference_image and not Path(c.reference_image).exists():
             c.reference_image = None
+        if not c.reference_image:
+            for ext in (".png", ".jpg", ".jpeg", ".webp"):
+                cand = CHARACTERS_DIR / f"{c.id}{ext}"
+                if cand.exists():
+                    c.reference_image = str(cand.resolve())
+                    break
         chars.append(c)
     return chars
 
